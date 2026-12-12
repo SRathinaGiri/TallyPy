@@ -692,6 +692,32 @@ def tally_formula_date(value):
     return f"{parsed.day}-{calendar.month_abbr[parsed.month]}-{parsed.year}"
 
 
+# Tally in Educational mode accepts dates only on the 1st, 2nd and 31st of a month; any other
+# SVTODATE is silently dropped and the request runs on a period left over from an earlier
+# request. So the period sent to Tally is widened to dates it always accepts, and the exact
+# chunk is chosen by a filter comparing dates as yyyymmdd numbers (no date parsing needed).
+# On a licensed Tally the result is the same.
+def safe_period(from_date, to_date):
+    start, end = parse_tally_date_value(from_date), parse_tally_date_value(to_date)
+    if not start or not end:
+        return tally_request_date(from_date), tally_request_date(to_date)
+    if start.day not in (1, 2, 31):
+        start = start.replace(day=2)
+    if end.day not in (1, 2, 31):
+        last = calendar.monthrange(end.year, end.month)[1]
+        end = end.replace(day=31) if last == 31 else end.replace(day=last) + timedelta(days=1)
+    return start.strftime("%Y%m%d"), end.strftime("%Y%m%d")
+
+
+def period_filter_xml(from_date, to_date):
+    start, end = parse_tally_date_value(from_date), parse_tally_date_value(to_date)
+    expr = "Yes"
+    if start and end:
+        day = "$$Number:($$PyrlYYYYMMDDFormat:$Date:&quot;&quot;)"
+        expr = f"{day} &gt;= {start.strftime('%Y%m%d')} AND {day} &lt;= {end.strftime('%Y%m%d')}"
+    return f"<SYSTEM TYPE='Formulae' NAME='TXMLInPeriod'>{expr}</SYSTEM>"
+
+
 def collection_filter_xml(from_date, to_date, master_from=None, master_to=None):
     filters = []
     formulas = []
@@ -710,13 +736,8 @@ def collection_filter_xml(from_date, to_date, master_from=None, master_to=None):
                 "</SYSTEM>"
             )
     else:
-        filters.append("<FILTER>DateRange</FILTER>")
-        formulas.append(
-            "<SYSTEM TYPE=\"Formulae\" NAME=\"DateRange\">"
-            f"$Date &gt;= $$Date:\"{escape(tally_formula_date(from_date))}\" "
-            f"AND $Date &lt;= $$Date:\"{escape(tally_formula_date(to_date))}\""
-            "</SYSTEM>"
-        )
+        filters.append("<FILTER>TXMLInPeriod</FILTER>")
+        formulas.append(period_filter_xml(from_date, to_date))
     return "".join(filters), "".join(formulas)
 
 
@@ -724,8 +745,9 @@ def build_voucher_probe_request_xml(company, from_date, to_date):
     static_vars = ["<SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>"]
     if company:
         static_vars.append(f"<SVCURRENTCOMPANY>{escape(company)}</SVCURRENTCOMPANY>")
-    static_vars.append(f"<SVFROMDATE TYPE='Date'>{escape(tally_request_date(from_date))}</SVFROMDATE>")
-    static_vars.append(f"<SVTODATE TYPE='Date'>{escape(tally_request_date(to_date))}</SVTODATE>")
+    sv_from, sv_to = safe_period(from_date, to_date)
+    static_vars.append(f"<SVFROMDATE TYPE='Date'>{escape(sv_from)}</SVFROMDATE>")
+    static_vars.append(f"<SVTODATE TYPE='Date'>{escape(sv_to)}</SVTODATE>")
     collection_filter, filter_formula = collection_filter_xml(from_date, to_date)
     return (
         "<ENVELOPE><HEADER><VERSION>1</VERSION><TALLYREQUEST>EXPORT</TALLYREQUEST>"
@@ -1002,7 +1024,7 @@ def cache_file_path(company, table_name, from_date, to_date, master_from=None, m
         clean_text(to_date),
         clean_text(master_from),
         clean_text(master_to),
-        "xml-v6",
+        "xml-v7",
     ])
     file_name = hashlib.sha1(key_text.encode("utf-8", errors="ignore")).hexdigest() + ".xml"
     return os.path.join(cache_root, file_name)
@@ -1336,55 +1358,76 @@ def masterid_filter_xml(master_from=None, master_to=None):
     return collection_filter, formula
 
 
+# Voucher ledger entries: the WALK collection is exported through a TYPE=Data report
+# (Form/Part/Line/Field) instead of a TYPE=Collection object dump. Each field reproduces the
+# value the collection export produced (dates yyyymmdd, signed plain amounts), so
+# parse_flat_vouchers reads exactly what it read before. The four per-entry ledger values
+# (MasterID, Parent, Primary Group, Ledger GSTIN) are no longer looked up by Tally for every
+# entry; fill_ledger_lookups adds them from the ledger export (see build_ledger_lookup).
+VOUCHER_ROWS_TDL = (
+    "<REPORT NAME='TXMLVoucherRowsReport'><FORMS>TXMLVoucherRowsReport</FORMS></REPORT><FORM NAME='TXMLVoucherRowsReport'>"
+    "<PARTS>TXMLVoucherRowsReport</PARTS><XMLTAG>DATA</XMLTAG></FORM><PART NAME='TXMLVoucherRowsReport'><LINES>TXMLVoucherRowsReport</LINES>"
+    "<REPEAT>TXMLVoucherRowsReport : TXMLFlatVoucherRows</REPEAT><SCROLLED>Vertical</SCROLLED></PART><LINE NAME='TXMLVoucherRowsReport'>"
+    "<FIELDS>TXMLF0,TXMLF1,TXMLF2,TXMLF3,TXMLF4,TXMLF5,TXMLF6,TXMLF7,TXMLF8,TXMLF9,TXMLF10,TXMLF11,TXMLF12,TXMLF13,TXMLF14</FIELDS><XMLTAG>ROW</XMLTAG>"
+    "</LINE><FIELD NAME='TXMLF0'><SET>$LedgerName</SET><XMLTAG>LEDGERNAME</XMLTAG></FIELD><FIELD NAME='TXMLF1'><SET>if $$IsEmpty:$Amount then &quot;&quot; "
+    "else if ($$IsDebit:$Amount AND NOT (NOT "
+    "$$IsEqual:($$String:$Amount:&quot;NoComma&quot;):($$StringFindAndReplace:($$String:$Amount:&quot;NoComma&quot;):&quot;(-)&quot;:&quot;&quot;))) OR "
+    "(NOT $$IsDebit:$Amount AND (NOT "
+    "$$IsEqual:($$String:$Amount:&quot;NoComma&quot;):($$StringFindAndReplace:($$String:$Amount:&quot;NoComma&quot;):&quot;(-)&quot;:&quot;&quot;))) then "
+    "&quot;-&quot; + $$StringFindAndReplace:($$String:$Amount:&quot;NoComma&quot;):&quot;(-)&quot;:&quot;&quot; else "
+    "$$StringFindAndReplace:($$String:$Amount:&quot;NoComma&quot;):&quot;(-)&quot;:&quot;&quot;</SET><XMLTAG>AMOUNT</XMLTAG></FIELD><FIELD NAME='TXMLF2'>"
+    "<SET>$IsDeemedPositive</SET><XMLTAG>ISDEEMEDPOSITIVE</XMLTAG></FIELD><FIELD NAME='TXMLF3'><SET>$$PyrlYYYYMMDDFormat:$TXMLDate:&quot;&quot;</SET>"
+    "<XMLTAG>TXMLDATE</XMLTAG></FIELD><FIELD NAME='TXMLF4'><SET>$TXMLVoucherTypeName</SET><XMLTAG>TXMLVOUCHERTYPENAME</XMLTAG></FIELD><FIELD NAME='TXMLF5'>"
+    "<SET>$TXMLVoucherNumber</SET><XMLTAG>TXMLVOUCHERNUMBER</XMLTAG></FIELD><FIELD NAME='TXMLF6'><SET>$TXMLPartyLedgerName</SET>"
+    "<XMLTAG>TXMLPARTYLEDGERNAME</XMLTAG></FIELD><FIELD NAME='TXMLF7'><SET>$TXMLPartyGSTIN</SET><XMLTAG>TXMLPARTYGSTIN</XMLTAG></FIELD><FIELD "
+    "NAME='TXMLF8'><SET>$TXMLVoucherNarration</SET><XMLTAG>TXMLVOUCHERNARRATION</XMLTAG></FIELD><FIELD NAME='TXMLF9'>"
+    "<SET>$$StringFindAndReplace:($$String:$TXMLSignedAmount:&quot;NoComma&quot;):&quot;(-)&quot;:&quot;-&quot;</SET><XMLTAG>TXMLSIGNEDAMOUNT</XMLTAG>"
+    "</FIELD><FIELD NAME='TXMLF10'><SET>$$StringFindAndReplace:($$String:$TXMLDebitAmount:&quot;NoComma&quot;):&quot;(-)&quot;:&quot;-&quot;</SET>"
+    "<XMLTAG>TXMLDEBITAMOUNT</XMLTAG></FIELD><FIELD NAME='TXMLF11'>"
+    "<SET>$$StringFindAndReplace:($$String:$TXMLCreditAmount:&quot;NoComma&quot;):&quot;(-)&quot;:&quot;-&quot;</SET><XMLTAG>TXMLCREDITAMOUNT</XMLTAG>"
+    "</FIELD><FIELD NAME='TXMLF12'><SET>$TXMLDrCr</SET><XMLTAG>TXMLDRCR</XMLTAG></FIELD><FIELD NAME='TXMLF13'><SET>$TXMLStatusOptional</SET>"
+    "<XMLTAG>TXMLSTATUSOPTIONAL</XMLTAG></FIELD><FIELD NAME='TXMLF14'><SET>$TXMLCompanyName</SET><XMLTAG>TXMLCOMPANYNAME</XMLTAG></FIELD><COLLECTION "
+    "NAME='TXMLBaseVouchers'><TYPE>Voucher</TYPE><FETCH>Date, VoucherTypeName, VoucherNumber, Narration, PartyLedgerName, PartyGSTIN, IsOptional</FETCH>"
+    "<FILTER>TXMLInPeriod</FILTER></COLLECTION><COLLECTION NAME='TXMLFlatVoucherRows'><SOURCECOLLECTION>TXMLBaseVouchers</SOURCECOLLECTION><WALK>All "
+    "Ledger Entries</WALK><FETCH>LedgerName, Amount, IsDeemedPositive, TXMLDate, TXMLVoucherTypeName, TXMLVoucherNumber, TXMLPartyLedgerName, "
+    "TXMLPartyGSTIN, TXMLVoucherNarration, TXMLSignedAmount, TXMLDebitAmount, TXMLCreditAmount, TXMLDrCr, TXMLStatusOptional, TXMLCompanyName</FETCH>"
+    "<COMPUTE>TXMLDate:$..Date</COMPUTE><COMPUTE>TXMLVoucherTypeName:$..VoucherTypeName</COMPUTE><COMPUTE>TXMLVoucherNumber:$..VoucherNumber</COMPUTE>"
+    "<COMPUTE>TXMLPartyLedgerName:If NOT $$IsEmpty:$..PartyLedgerName Then $..PartyLedgerName Else &quot;N/A&quot;</COMPUTE>"
+    "<COMPUTE>TXMLPartyGSTIN:$..PartyGSTIN</COMPUTE><COMPUTE>TXMLVoucherNarration:$..Narration</COMPUTE><COMPUTE>TXMLSignedAmount:If ($IsDeemedPositive OR "
+    "$Amount &lt; 0) Then $$Abs:$Amount * -1 Else $$Abs:$Amount</COMPUTE><COMPUTE>TXMLDebitAmount:If ($IsDeemedPositive OR $Amount &lt; 0) Then "
+    "$$Abs:$Amount Else 0</COMPUTE><COMPUTE>TXMLCreditAmount:If ($IsDeemedPositive OR $Amount &lt; 0) Then 0 Else $$Abs:$Amount</COMPUTE>"
+    "<COMPUTE>TXMLDrCr:If ($IsDeemedPositive OR $Amount &lt; 0) Then &quot;Dr&quot; Else &quot;Cr&quot;</COMPUTE><COMPUTE>TXMLStatusOptional:If "
+    "$..IsOptional Then &quot;Yes&quot; Else &quot;No&quot;</COMPUTE><COMPUTE>TXMLCompanyName:##SVCurrentCompany</COMPUTE></COLLECTION>"
+)
+
+
 def build_flat_voucher_request_xml(company, from_date, to_date, master_from=None, master_to=None):
     static_vars = ["<SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>"]
     if company:
         static_vars.append(f"<SVCURRENTCOMPANY>{escape(company)}</SVCURRENTCOMPANY>")
-    static_vars.append(f"<SVFROMDATE TYPE='Date'>{escape(tally_request_date(from_date))}</SVFROMDATE>")
-    static_vars.append(f"<SVTODATE TYPE='Date'>{escape(tally_request_date(to_date))}</SVTODATE>")
+    sv_from, sv_to = safe_period(from_date, to_date)
+    static_vars.append(f"<SVFROMDATE TYPE='Date'>{escape(sv_from)}</SVFROMDATE>")
+    static_vars.append(f"<SVTODATE TYPE='Date'>{escape(sv_to)}</SVTODATE>")
     collection_filter, filter_formula = masterid_filter_xml(master_from, master_to)
+    tdl = VOUCHER_ROWS_TDL.replace("<FILTER>TXMLInPeriod</FILTER>", "<FILTER>TXMLInPeriod</FILTER>" + collection_filter, 1)
 
     return (
         "<ENVELOPE><HEADER><VERSION>1</VERSION><TALLYREQUEST>EXPORT</TALLYREQUEST>"
-        "<TYPE>COLLECTION</TYPE><ID>TXMLFlatVoucherRows</ID></HEADER><BODY><DESC>"
+        "<TYPE>DATA</TYPE><ID>TXMLVoucherRowsReport</ID></HEADER><BODY><DESC>"
         f"<STATICVARIABLES>{''.join(static_vars)}</STATICVARIABLES>"
-        "<TDL><TDLMESSAGE>"
-        "<COLLECTION NAME=\"TXMLBaseVouchers\"><TYPE>Voucher</TYPE>"
-        f"{collection_filter}"
-        "<FETCH>Date, VoucherTypeName, VoucherNumber, Narration, PartyLedgerName, PartyGSTIN, IsOptional</FETCH>"
-        "</COLLECTION>"
-        "<COLLECTION NAME=\"TXMLFlatVoucherRows\"><SOURCECOLLECTION>TXMLBaseVouchers</SOURCECOLLECTION>"
-        "<WALK>All Ledger Entries</WALK>"
-        "<FETCH>LedgerName, Amount, IsDeemedPositive, TXMLDate, TXMLVoucherTypeName, TXMLVoucherNumber, "
-        "TXMLPartyLedgerName, TXMLPartyGSTIN, TXMLVoucherNarration, TXMLSignedAmount, TXMLDebitAmount, "
-        "TXMLCreditAmount, TXMLDrCr, TXMLEntryLedgerMasterID, TXMLEntryParentLedger, TXMLEntryPrimaryGroup, "
-        "TXMLEntryLedgerGSTIN, TXMLStatusOptional, TXMLCompanyName</FETCH>"
-        "<COMPUTE>TXMLDate:$..Date</COMPUTE>"
-        "<COMPUTE>TXMLVoucherTypeName:$..VoucherTypeName</COMPUTE>"
-        "<COMPUTE>TXMLVoucherNumber:$..VoucherNumber</COMPUTE>"
-        "<COMPUTE>TXMLPartyLedgerName:If NOT $$IsEmpty:$..PartyLedgerName Then $..PartyLedgerName Else \"N/A\"</COMPUTE>"
-        "<COMPUTE>TXMLPartyGSTIN:$..PartyGSTIN</COMPUTE>"
-        "<COMPUTE>TXMLVoucherNarration:$..Narration</COMPUTE>"
-        "<COMPUTE>TXMLSignedAmount:If ($IsDeemedPositive OR $Amount < 0) Then $$Abs:$Amount * -1 Else $$Abs:$Amount</COMPUTE>"
-        "<COMPUTE>TXMLDebitAmount:If ($IsDeemedPositive OR $Amount < 0) Then $$Abs:$Amount Else 0</COMPUTE>"
-        "<COMPUTE>TXMLCreditAmount:If ($IsDeemedPositive OR $Amount < 0) Then 0 Else $$Abs:$Amount</COMPUTE>"
-        "<COMPUTE>TXMLDrCr:If ($IsDeemedPositive OR $Amount < 0) Then \"Dr\" Else \"Cr\"</COMPUTE>"
-        "<COMPUTE>TXMLEntryLedgerMasterID:$MasterID:Ledger:$LedgerName</COMPUTE>"
-        "<COMPUTE>TXMLEntryParentLedger:$Parent:Ledger:$LedgerName</COMPUTE>"
-        "<COMPUTE>TXMLEntryPrimaryGroup:$_PrimaryGroup:Ledger:$LedgerName</COMPUTE>"
-        "<COMPUTE>TXMLEntryLedgerGSTIN:$PartyGSTIN:Ledger:$LedgerName</COMPUTE>"
-        "<COMPUTE>TXMLStatusOptional:If $..IsOptional Then \"Yes\" Else \"No\"</COMPUTE>"
-        "<COMPUTE>TXMLCompanyName:##SVCurrentCompany</COMPUTE>"
-        "</COLLECTION>"
-        f"{filter_formula}"
-        "</TDLMESSAGE></TDL></DESC></BODY></ENVELOPE>"
+        f"<TDL><TDLMESSAGE>{tdl}{period_filter_xml(from_date, to_date)}{filter_formula}</TDLMESSAGE></TDL></DESC></BODY></ENVELOPE>"
     )
 
 
-def build_stock_item_request_xml(company):
+def build_stock_item_request_xml(company, from_date="", to_date=""):
     static_vars = ["<SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>"]
     if company:
         static_vars.append(f"<SVCURRENTCOMPANY>{escape(company)}</SVCURRENTCOMPANY>")
+    # Pass the period explicitly: without it Tally values stock over whatever period an
+    # earlier request left behind.
+    if parse_tally_date_value(from_date) and parse_tally_date_value(to_date):
+        static_vars.append(f"<SVFROMDATE TYPE='Date'>{escape(tally_request_date(from_date))}</SVFROMDATE>")
+        static_vars.append(f"<SVTODATE TYPE='Date'>{escape(tally_request_date(to_date))}</SVTODATE>")
 
     return (
         "<ENVELOPE><HEADER><VERSION>1</VERSION><TALLYREQUEST>EXPORT</TALLYREQUEST>"
@@ -1401,39 +1444,61 @@ def build_stock_item_request_xml(company):
     )
 
 
+# Inventory entries: same WALK, exported as a TYPE=Data report. Amounts are signed
+# base-currency values (forex lines included); the rate is the base-currency rate.
+INVENTORY_ROWS_TDL = (
+    "<REPORT NAME='TXMLInventoryRowsReport'><FORMS>TXMLInventoryRowsReport</FORMS></REPORT><FORM NAME='TXMLInventoryRowsReport'>"
+    "<PARTS>TXMLInventoryRowsReport</PARTS><XMLTAG>DATA</XMLTAG></FORM><PART NAME='TXMLInventoryRowsReport'><LINES>TXMLInventoryRowsReport</LINES>"
+    "<REPEAT>TXMLInventoryRowsReport : TXMLFlatInventoryRows</REPEAT><SCROLLED>Vertical</SCROLLED></PART><LINE NAME='TXMLInventoryRowsReport'>"
+    "<FIELDS>TXMLF0,TXMLF1,TXMLF2,TXMLF3,TXMLF4,TXMLF5,TXMLF6,TXMLF7,TXMLF8,TXMLF9,TXMLF10,TXMLF11,TXMLF12</FIELDS><XMLTAG>ROW</XMLTAG></LINE><FIELD "
+    "NAME='TXMLF0'><SET>$StockItemName</SET><XMLTAG>STOCKITEMNAME</XMLTAG></FIELD><FIELD NAME='TXMLF1'><SET>if $$IsEmpty:$BilledQty then &quot;&quot; else "
+    "$$StringFindAndReplace:(&quot; &quot; + $$String:$BilledQty:&quot;NoComma&quot;):&quot; (-)&quot;:&quot;-&quot;</SET><XMLTAG>BILLEDQTY</XMLTAG>"
+    "</FIELD><FIELD NAME='TXMLF2'><SET>if $$IsEmpty:$Rate then &quot;&quot; else $$String:($$BaseValue:$Rate):&quot;NoComma&quot;</SET>"
+    "<XMLTAG>RATE</XMLTAG></FIELD><FIELD NAME='TXMLF3'><SET>if $$IsEmpty:$Amount then &quot;&quot; else if ($$IsDebit:$Amount AND NOT (NOT "
+    "$$IsEqual:($$String:$Amount:&quot;NoComma&quot;):($$StringFindAndReplace:($$String:$Amount:&quot;NoComma&quot;):&quot;(-)&quot;:&quot;&quot;))) OR "
+    "(NOT $$IsDebit:$Amount AND (NOT "
+    "$$IsEqual:($$String:$Amount:&quot;NoComma&quot;):($$StringFindAndReplace:($$String:$Amount:&quot;NoComma&quot;):&quot;(-)&quot;:&quot;&quot;))) then "
+    "&quot;-&quot; + $$StringFindAndReplace:($$String:$Amount:&quot;NoComma&quot;):&quot;(-)&quot;:&quot;&quot; else "
+    "$$StringFindAndReplace:($$String:$Amount:&quot;NoComma&quot;):&quot;(-)&quot;:&quot;&quot;</SET><XMLTAG>AMOUNT</XMLTAG></FIELD><FIELD NAME='TXMLF4'>"
+    "<SET>$$PyrlYYYYMMDDFormat:$TXMLDate:&quot;&quot;</SET><XMLTAG>TXMLDATE</XMLTAG></FIELD><FIELD NAME='TXMLF5'><SET>$TXMLVoucherTypeName</SET>"
+    "<XMLTAG>TXMLVOUCHERTYPENAME</XMLTAG></FIELD><FIELD NAME='TXMLF6'><SET>$TXMLVoucherNumber</SET><XMLTAG>TXMLVOUCHERNUMBER</XMLTAG></FIELD><FIELD "
+    "NAME='TXMLF7'><SET>$TXMLVoucherNarration</SET><XMLTAG>TXMLVOUCHERNARRATION</XMLTAG></FIELD><FIELD NAME='TXMLF8'><SET>$TXMLCompanyName</SET>"
+    "<XMLTAG>TXMLCOMPANYNAME</XMLTAG></FIELD><FIELD NAME='TXMLF9'><SET>if $$IsEmpty:$TXMLSignedQty then &quot;&quot; else $$StringFindAndReplace:(&quot; "
+    "&quot; + $$String:$TXMLSignedQty:&quot;NoComma&quot;):&quot; (-)&quot;:&quot;-&quot;</SET><XMLTAG>TXMLSIGNEDQTY</XMLTAG></FIELD><FIELD NAME='TXMLF10'>"
+    "<SET>if $$IsEmpty:$TXMLSignedAmount then &quot;&quot; else if ($$IsDebit:$TXMLSignedAmount AND NOT (NOT "
+    "$$IsEqual:($$String:$TXMLSignedAmount:&quot;NoComma&quot;):($$StringFindAndReplace:($$String:$TXMLSignedAmount:&quot;NoComma&quot;):&quot;(-)&quot;:&quot;&quot;))) "
+    "OR (NOT $$IsDebit:$TXMLSignedAmount AND (NOT "
+    "$$IsEqual:($$String:$TXMLSignedAmount:&quot;NoComma&quot;):($$StringFindAndReplace:($$String:$TXMLSignedAmount:&quot;NoComma&quot;):&quot;(-)&quot;:&quot;&quot;))) "
+    "then &quot;-&quot; + $$StringFindAndReplace:($$String:$TXMLSignedAmount:&quot;NoComma&quot;):&quot;(-)&quot;:&quot;&quot; else "
+    "$$StringFindAndReplace:($$String:$TXMLSignedAmount:&quot;NoComma&quot;):&quot;(-)&quot;:&quot;&quot;</SET><XMLTAG>TXMLSIGNEDAMOUNT</XMLTAG></FIELD>"
+    "<FIELD NAME='TXMLF11'><SET>$TXMLGodownName</SET><XMLTAG>TXMLGODOWNNAME</XMLTAG></FIELD><FIELD NAME='TXMLF12'><SET>$TXMLBatchName</SET>"
+    "<XMLTAG>TXMLBATCHNAME</XMLTAG></FIELD><COLLECTION NAME='TXMLBaseInventoryVouchers'><TYPE>Voucher</TYPE><FETCH>Date, VoucherTypeName, VoucherNumber, "
+    "Narration</FETCH><FILTER>TXMLInPeriod</FILTER></COLLECTION><COLLECTION NAME='TXMLFlatInventoryRows'>"
+    "<SOURCECOLLECTION>TXMLBaseInventoryVouchers</SOURCECOLLECTION><WALK>All Inventory Entries</WALK><FETCH>StockItemName, BilledQty, Rate, Amount, "
+    "TXMLDate, TXMLVoucherTypeName, TXMLVoucherNumber, TXMLVoucherNarration, TXMLCompanyName, TXMLSignedQty, TXMLSignedAmount, TXMLGodownName, "
+    "TXMLBatchName</FETCH><COMPUTE>TXMLDate:$..Date</COMPUTE><COMPUTE>TXMLVoucherTypeName:$..VoucherTypeName</COMPUTE>"
+    "<COMPUTE>TXMLVoucherNumber:$..VoucherNumber</COMPUTE><COMPUTE>TXMLVoucherNarration:$..Narration</COMPUTE>"
+    "<COMPUTE>TXMLCompanyName:##SVCurrentCompany</COMPUTE><COMPUTE>TXMLSignedQty:If $IsDeemedPositive Then $$Abs:$BilledQty Else $$Abs:$BilledQty * "
+    "-1</COMPUTE><COMPUTE>TXMLSignedAmount:If $IsDeemedPositive Then $$Abs:$Amount Else $$Abs:$Amount * -1</COMPUTE>"
+    "<COMPUTE>TXMLGodownName:$GodownName</COMPUTE><COMPUTE>TXMLBatchName:$BatchName</COMPUTE></COLLECTION>"
+)
+
+
 def build_flat_inventory_entries_request_xml(company, from_date, to_date, master_from=None, master_to=None):
     static_vars = ["<SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>"]
     if company:
         static_vars.append(f"<SVCURRENTCOMPANY>{escape(company)}</SVCURRENTCOMPANY>")
-    static_vars.append(f"<SVFROMDATE TYPE='Date'>{escape(tally_request_date(from_date))}</SVFROMDATE>")
-    static_vars.append(f"<SVTODATE TYPE='Date'>{escape(tally_request_date(to_date))}</SVTODATE>")
+    sv_from, sv_to = safe_period(from_date, to_date)
+    static_vars.append(f"<SVFROMDATE TYPE='Date'>{escape(sv_from)}</SVFROMDATE>")
+    static_vars.append(f"<SVTODATE TYPE='Date'>{escape(sv_to)}</SVTODATE>")
     collection_filter, filter_formula = masterid_filter_xml(master_from, master_to)
+    tdl = INVENTORY_ROWS_TDL.replace("<FILTER>TXMLInPeriod</FILTER>", "<FILTER>TXMLInPeriod</FILTER>" + collection_filter, 1)
 
     return (
         "<ENVELOPE><HEADER><VERSION>1</VERSION><TALLYREQUEST>EXPORT</TALLYREQUEST>"
-        "<TYPE>COLLECTION</TYPE><ID>TXMLFlatInventoryRows</ID></HEADER><BODY><DESC>"
+        "<TYPE>DATA</TYPE><ID>TXMLInventoryRowsReport</ID></HEADER><BODY><DESC>"
         f"<STATICVARIABLES>{''.join(static_vars)}</STATICVARIABLES>"
-        "<TDL><TDLMESSAGE>"
-        "<COLLECTION NAME=\"TXMLBaseInventoryVouchers\"><TYPE>Voucher</TYPE>"
-        f"{collection_filter}"
-        "<FETCH>Date, VoucherTypeName, VoucherNumber, Narration</FETCH>"
-        "</COLLECTION>"
-        "<COLLECTION NAME=\"TXMLFlatInventoryRows\"><SOURCECOLLECTION>TXMLBaseInventoryVouchers</SOURCECOLLECTION>"
-        "<WALK>All Inventory Entries</WALK>"
-        "<FETCH>StockItemName, BilledQty, Rate, Amount, TXMLDate, TXMLVoucherTypeName, TXMLVoucherNumber, "
-        "TXMLVoucherNarration, TXMLCompanyName, TXMLSignedQty, TXMLSignedAmount, TXMLGodownName, TXMLBatchName</FETCH>"
-        "<COMPUTE>TXMLDate:$..Date</COMPUTE>"
-        "<COMPUTE>TXMLVoucherTypeName:$..VoucherTypeName</COMPUTE>"
-        "<COMPUTE>TXMLVoucherNumber:$..VoucherNumber</COMPUTE>"
-        "<COMPUTE>TXMLVoucherNarration:$..Narration</COMPUTE>"
-        "<COMPUTE>TXMLCompanyName:##SVCurrentCompany</COMPUTE>"
-        "<COMPUTE>TXMLSignedQty:If $IsDeemedPositive Then $$Abs:$BilledQty Else $$Abs:$BilledQty * -1</COMPUTE>"
-        "<COMPUTE>TXMLSignedAmount:If $IsDeemedPositive Then $$Abs:$Amount Else $$Abs:$Amount * -1</COMPUTE>"
-        "<COMPUTE>TXMLGodownName:$GodownName</COMPUTE>"
-        "<COMPUTE>TXMLBatchName:$BatchName</COMPUTE>"
-        "</COLLECTION>"
-        f"{filter_formula}"
-        "</TDLMESSAGE></TDL></DESC></BODY></ENVELOPE>"
+        f"<TDL><TDLMESSAGE>{tdl}{period_filter_xml(from_date, to_date)}{filter_formula}</TDLMESSAGE></TDL></DESC></BODY></ENVELOPE>"
     )
 
 
@@ -1602,6 +1667,43 @@ def parse_ledgers(root, group_map=None):
     return [{column: row.get(column, "") for column in LEDGER_COLUMNS} for row in sorted(ledger_rows, key=lambda item: (int(item.get("MasterID") or 0), item.get("Name", "")))]
 
 
+LEDGER_LOOKUP_TAGS = {
+    "TXMLENTRYLEDGERMASTERID": "MASTERID",
+    "TXMLENTRYPARENTLEDGER": "PARENT",
+    "TXMLENTRYPRIMARYGROUP": "PRIMARYGROUP",
+    "TXMLENTRYLEDGERGSTIN": "PARTYGSTIN",
+}
+
+
+def build_ledger_lookup(ledger_root):
+    """Ledger values per ledger name exactly as stored (untrimmed): names can differ only by a
+    trailing space or line break, and Tally's own lookup tells those apart."""
+    lookup = {}
+    for elem in ledger_root.iter():
+        if strip_ns(elem.tag).upper() != "LEDGER":
+            continue
+        name = elem.get("NAME")
+        if name is None or not name.strip():
+            child = elem.find("NAME")
+            name = child.text if child is not None and child.text else ""
+        if not name.strip() or name in lookup:
+            continue
+        lookup[name] = {tag: direct_child_text(elem, source) for tag, source in LEDGER_LOOKUP_TAGS.items()}
+    return lookup
+
+
+def fill_ledger_lookups(root, lookup):
+    """Add the per-entry ledger tags the old collection request computed in Tally."""
+    for elem in root.iter():
+        if strip_ns(elem.tag).upper() != "ROW":
+            continue
+        name_elem = elem.find("LEDGERNAME")
+        values = lookup.get(name_elem.text if name_elem is not None and name_elem.text else "", {})
+        for tag in LEDGER_LOOKUP_TAGS:
+            ET.SubElement(elem, tag).text = values.get(tag, "")
+    return root
+
+
 def parse_flat_vouchers(root, ledger_meta, company, from_date, to_date, vtype_map=None, diagnostics=None):
     rows = []
     formatted_from_date = format_tally_date(from_date)
@@ -1703,7 +1805,7 @@ def parse_stock_items(root):
 def parse_flat_inventory_entries(root, company):
     rows = []
     for inv in root.iter():
-        if strip_ns(inv.tag).upper() != "INVENTORYENTRY":
+        if strip_ns(inv.tag).upper() not in ("ROW", "INVENTORYENTRY"):
             continue
         item_name = first_non_empty_text(inv, ["STOCKITEMNAME"])
         v_type = first_non_empty_text(inv, ["TXMLVOUCHERTYPENAME", "VOUCHERTYPENAME"])
@@ -1774,6 +1876,7 @@ def load_tally_data(host, port, company, from_date, to_date, log=None, context=N
     ledger_root = parse_xml_root(post_to_tally(url, build_ledger_request_xml(selected_company), context=context))
     ledger_rows = parse_ledgers(ledger_root, group_map)
     ledger_meta = {row["Name"]: row for row in ledger_rows}
+    ledger_lookup = build_ledger_lookup(ledger_root)
     if log:
         log(f"Ledgers parsed in {time.perf_counter() - started:.1f}s. Rows: {len(ledger_rows)}.")
 
@@ -1787,7 +1890,7 @@ def load_tally_data(host, port, company, from_date, to_date, log=None, context=N
         to_date,
         "vouchers_flat",
         build_flat_voucher_request_xml,
-        lambda root, chunk_from, chunk_to: parse_flat_vouchers(root, ledger_meta, selected_company, chunk_from, chunk_to, vtype_map, voucher_diagnostics),
+        lambda root, chunk_from, chunk_to: parse_flat_vouchers(fill_ledger_lookups(root, ledger_lookup), ledger_meta, selected_company, chunk_from, chunk_to, vtype_map, voucher_diagnostics),
         log,
         context,
         warnings,
@@ -1807,7 +1910,7 @@ def load_tally_data(host, port, company, from_date, to_date, log=None, context=N
     if log:
         log("Fetching stock items.")
     started = time.perf_counter()
-    stock_item_root = parse_xml_root(post_to_tally(url, build_stock_item_request_xml(selected_company), context=context))
+    stock_item_root = parse_xml_root(post_to_tally(url, build_stock_item_request_xml(selected_company, from_date, to_date), context=context))
     stock_item_rows = parse_stock_items(stock_item_root)
     if log:
         log(f"Stock items parsed in {time.perf_counter() - started:.1f}s. Rows: {len(stock_item_rows)}.")
@@ -1955,6 +2058,7 @@ def load_tally_data_csv_backed(host, port, company, from_date, to_date, log=None
         ledger_root = parse_xml_root(post_to_tally(url, build_ledger_request_xml(selected_company), context=context))
         ledger_rows = parse_ledgers(ledger_root, group_map)
         ledger_meta = {row["Name"]: row for row in ledger_rows}
+        ledger_lookup = build_ledger_lookup(ledger_root)
         ledger_count = write_rows_to_csv(ledger_writer, ledger_rows, LEDGER_COLUMNS, selected_company, from_date, to_date)
         if log:
             log(f"Ledgers parsed in {time.perf_counter() - started:.1f}s. Rows: {ledger_count}.")
@@ -1978,7 +2082,7 @@ def load_tally_data_csv_backed(host, port, company, from_date, to_date, log=None
             to_date,
             "vouchers_flat",
             build_flat_voucher_request_xml,
-            lambda root, chunk_from, chunk_to: parse_flat_vouchers(root, ledger_meta, selected_company, chunk_from, chunk_to, vtype_map, voucher_diagnostics),
+            lambda root, chunk_from, chunk_to: parse_flat_vouchers(fill_ledger_lookups(root, ledger_lookup), ledger_meta, selected_company, chunk_from, chunk_to, vtype_map, voucher_diagnostics),
             handle_voucher_rows,
             log,
             context,
@@ -1989,7 +2093,7 @@ def load_tally_data_csv_backed(host, port, company, from_date, to_date, log=None
         if log:
             log("Fetching stock items.")
         started = time.perf_counter()
-        stock_item_root = parse_xml_root(post_to_tally(url, build_stock_item_request_xml(selected_company), context=context))
+        stock_item_root = parse_xml_root(post_to_tally(url, build_stock_item_request_xml(selected_company, from_date, to_date), context=context))
         stock_item_rows = parse_stock_items(stock_item_root)
         stock_item_count = write_rows_to_csv(stock_item_writer, stock_item_rows, STOCK_ITEM_COLUMNS, selected_company, from_date, to_date)
         if log:
