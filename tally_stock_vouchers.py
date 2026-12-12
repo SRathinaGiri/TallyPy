@@ -129,7 +129,7 @@ def fetch_xml_cached(url, xml_text, company, table_name, from_date, to_date):
     if os.environ.get("TALLYXML_DISABLE_CACHE") == "1":
         return post_to_tally(url, xml_text)
     cache_root = os.path.join(os.getcwd(), ".tally_cache")
-    key_text = "|".join([clean_text(company), table_name, clean_text(from_date), clean_text(to_date), "xml-v3"])
+    key_text = "|".join([clean_text(company), table_name, clean_text(from_date), clean_text(to_date), "xml-v4"])
     path = os.path.join(cache_root, hashlib.sha1(key_text.encode("utf-8", errors="ignore")).hexdigest() + ".xml")
     if os.path.exists(path):
         with open(path, "r", encoding="utf-8", errors="replace") as handle:
@@ -190,6 +190,63 @@ F_FROM = format_tally_date(RAW_FROM)
 F_TO = format_tally_date(RAW_TO)
 
 rows = []
+# Inventory entries: the same WALK collection as before, exported through a TYPE=Data report.
+# Each field reproduces the collection's raw XML value (forex lines keep the base-currency rate
+# and unsigned base amount the old text yielded), so the parser reads exactly what it read before.
+INVENTORY_ROWS_TDL = (
+    "<REPORT NAME='TXMLInventoryRowsReport'><FORMS>TXMLInventoryRowsReport</FORMS></REPORT><FORM NAME='TXMLInventoryRowsReport'>"
+    "<PARTS>TXMLInventoryRowsReport</PARTS><XMLTAG>DATA</XMLTAG></FORM><PART NAME='TXMLInventoryRowsReport'><LINES>TXMLInventoryRowsReport</LINES>"
+    "<REPEAT>TXMLInventoryRowsReport : TXMLFlatInventoryRows</REPEAT><SCROLLED>Vertical</SCROLLED></PART><LINE NAME='TXMLInventoryRowsReport'>"
+    "<FIELDS>TXMLF0,TXMLF1,TXMLF2,TXMLF3,TXMLF4,TXMLF5,TXMLF6,TXMLF7,TXMLF8,TXMLF9,TXMLF10,TXMLF11,TXMLF12</FIELDS><XMLTAG>ROW</XMLTAG></LINE><FIELD "
+    "NAME='TXMLF0'><SET>$StockItemName</SET><XMLTAG>STOCKITEMNAME</XMLTAG></FIELD><FIELD NAME='TXMLF1'><SET>if $$IsEmpty:$BilledQty then &quot;&quot; else "
+    "$$StringFindAndReplace:(&quot; &quot; + $$String:$BilledQty:&quot;NoComma&quot;):&quot; (-)&quot;:&quot;-&quot;</SET><XMLTAG>BILLEDQTY</XMLTAG>"
+    "</FIELD><FIELD NAME='TXMLF2'><SET>if $$IsEmpty:$Rate then &quot;&quot; else $$String:($$BaseValue:$Rate):&quot;NoComma&quot;</SET>"
+    "<XMLTAG>RATE</XMLTAG></FIELD><FIELD NAME='TXMLF3'><SET>if "
+    "$$IsEqual:($$String:$Rate:&quot;NoComma&quot;):($$String:($$BaseValue:$Rate):&quot;NoComma&quot;) then (if $$IsEmpty:$Amount then &quot;&quot; else "
+    "if ($$IsDebit:$Amount AND NOT (NOT "
+    "$$IsEqual:($$String:$Amount:&quot;NoComma&quot;):($$StringFindAndReplace:($$String:$Amount:&quot;NoComma&quot;):&quot;(-)&quot;:&quot;&quot;))) OR "
+    "(NOT $$IsDebit:$Amount AND (NOT "
+    "$$IsEqual:($$String:$Amount:&quot;NoComma&quot;):($$StringFindAndReplace:($$String:$Amount:&quot;NoComma&quot;):&quot;(-)&quot;:&quot;&quot;))) then "
+    "&quot;-&quot; + $$StringFindAndReplace:($$String:$Amount:&quot;NoComma&quot;):&quot;(-)&quot;:&quot;&quot; else "
+    "$$StringFindAndReplace:($$String:$Amount:&quot;NoComma&quot;):&quot;(-)&quot;:&quot;&quot;) else $$StringFindAndReplace:(if $$IsEmpty:$Amount then "
+    "&quot;&quot; else if ($$IsDebit:$Amount AND NOT (NOT "
+    "$$IsEqual:($$String:$Amount:&quot;NoComma&quot;):($$StringFindAndReplace:($$String:$Amount:&quot;NoComma&quot;):&quot;(-)&quot;:&quot;&quot;))) OR "
+    "(NOT $$IsDebit:$Amount AND (NOT "
+    "$$IsEqual:($$String:$Amount:&quot;NoComma&quot;):($$StringFindAndReplace:($$String:$Amount:&quot;NoComma&quot;):&quot;(-)&quot;:&quot;&quot;))) then "
+    "&quot;-&quot; + $$StringFindAndReplace:($$String:$Amount:&quot;NoComma&quot;):&quot;(-)&quot;:&quot;&quot; else "
+    "$$StringFindAndReplace:($$String:$Amount:&quot;NoComma&quot;):&quot;(-)&quot;:&quot;&quot;):&quot;-&quot;:&quot;&quot;</SET><XMLTAG>AMOUNT</XMLTAG>"
+    "</FIELD><FIELD NAME='TXMLF4'><SET>$$PyrlYYYYMMDDFormat:$TXMLDate:&quot;&quot;</SET><XMLTAG>TXMLDATE</XMLTAG></FIELD><FIELD NAME='TXMLF5'>"
+    "<SET>$TXMLVoucherTypeName</SET><XMLTAG>TXMLVOUCHERTYPENAME</XMLTAG></FIELD><FIELD NAME='TXMLF6'><SET>$TXMLVoucherNumber</SET>"
+    "<XMLTAG>TXMLVOUCHERNUMBER</XMLTAG></FIELD><FIELD NAME='TXMLF7'><SET>$TXMLVoucherNarration</SET><XMLTAG>TXMLVOUCHERNARRATION</XMLTAG></FIELD><FIELD "
+    "NAME='TXMLF8'><SET>$TXMLCompanyName</SET><XMLTAG>TXMLCOMPANYNAME</XMLTAG></FIELD><FIELD NAME='TXMLF9'><SET>if $$IsEmpty:$TXMLSignedQty then "
+    "&quot;&quot; else $$StringFindAndReplace:(&quot; &quot; + $$String:$TXMLSignedQty:&quot;NoComma&quot;):&quot; (-)&quot;:&quot;-&quot;</SET>"
+    "<XMLTAG>TXMLSIGNEDQTY</XMLTAG></FIELD><FIELD NAME='TXMLF10'><SET>if "
+    "$$IsEqual:($$String:$Rate:&quot;NoComma&quot;):($$String:($$BaseValue:$Rate):&quot;NoComma&quot;) then (if $$IsEmpty:$TXMLSignedAmount then "
+    "&quot;&quot; else if ($$IsDebit:$TXMLSignedAmount AND NOT (NOT "
+    "$$IsEqual:($$String:$TXMLSignedAmount:&quot;NoComma&quot;):($$StringFindAndReplace:($$String:$TXMLSignedAmount:&quot;NoComma&quot;):&quot;(-)&quot;:&quot;&quot;))) "
+    "OR (NOT $$IsDebit:$TXMLSignedAmount AND (NOT "
+    "$$IsEqual:($$String:$TXMLSignedAmount:&quot;NoComma&quot;):($$StringFindAndReplace:($$String:$TXMLSignedAmount:&quot;NoComma&quot;):&quot;(-)&quot;:&quot;&quot;))) "
+    "then &quot;-&quot; + $$StringFindAndReplace:($$String:$TXMLSignedAmount:&quot;NoComma&quot;):&quot;(-)&quot;:&quot;&quot; else "
+    "$$StringFindAndReplace:($$String:$TXMLSignedAmount:&quot;NoComma&quot;):&quot;(-)&quot;:&quot;&quot;) else $$StringFindAndReplace:(if "
+    "$$IsEmpty:$TXMLSignedAmount then &quot;&quot; else if ($$IsDebit:$TXMLSignedAmount AND NOT (NOT "
+    "$$IsEqual:($$String:$TXMLSignedAmount:&quot;NoComma&quot;):($$StringFindAndReplace:($$String:$TXMLSignedAmount:&quot;NoComma&quot;):&quot;(-)&quot;:&quot;&quot;))) "
+    "OR (NOT $$IsDebit:$TXMLSignedAmount AND (NOT "
+    "$$IsEqual:($$String:$TXMLSignedAmount:&quot;NoComma&quot;):($$StringFindAndReplace:($$String:$TXMLSignedAmount:&quot;NoComma&quot;):&quot;(-)&quot;:&quot;&quot;))) "
+    "then &quot;-&quot; + $$StringFindAndReplace:($$String:$TXMLSignedAmount:&quot;NoComma&quot;):&quot;(-)&quot;:&quot;&quot; else "
+    "$$StringFindAndReplace:($$String:$TXMLSignedAmount:&quot;NoComma&quot;):&quot;(-)&quot;:&quot;&quot;):&quot;-&quot;:&quot;&quot;</SET>"
+    "<XMLTAG>TXMLSIGNEDAMOUNT</XMLTAG></FIELD><FIELD NAME='TXMLF11'><SET>$TXMLGodownName</SET><XMLTAG>TXMLGODOWNNAME</XMLTAG></FIELD><FIELD NAME='TXMLF12'>"
+    "<SET>$TXMLBatchName</SET><XMLTAG>TXMLBATCHNAME</XMLTAG></FIELD><COLLECTION NAME='TXMLBaseInventoryVouchers'><TYPE>Voucher</TYPE><FETCH>Date, "
+    "VoucherTypeName, VoucherNumber, Narration</FETCH></COLLECTION><COLLECTION NAME='TXMLFlatInventoryRows'>"
+    "<SOURCECOLLECTION>TXMLBaseInventoryVouchers</SOURCECOLLECTION><WALK>All Inventory Entries</WALK><FETCH>StockItemName, BilledQty, Rate, Amount, "
+    "TXMLDate, TXMLVoucherTypeName, TXMLVoucherNumber, TXMLVoucherNarration, TXMLCompanyName, TXMLSignedQty, TXMLSignedAmount, TXMLGodownName, "
+    "TXMLBatchName</FETCH><COMPUTE>TXMLDate:$..Date</COMPUTE><COMPUTE>TXMLVoucherTypeName:$..VoucherTypeName</COMPUTE>"
+    "<COMPUTE>TXMLVoucherNumber:$..VoucherNumber</COMPUTE><COMPUTE>TXMLVoucherNarration:$..Narration</COMPUTE>"
+    "<COMPUTE>TXMLCompanyName:##SVCurrentCompany</COMPUTE><COMPUTE>TXMLSignedQty:If $IsDeemedPositive Then $$Abs:$BilledQty Else $$Abs:$BilledQty * "
+    "-1</COMPUTE><COMPUTE>TXMLSignedAmount:If $IsDeemedPositive Then $$Abs:$Amount Else $$Abs:$Amount * -1</COMPUTE>"
+    "<COMPUTE>TXMLGodownName:$GodownName</COMPUTE><COMPUTE>TXMLBatchName:$BatchName</COMPUTE></COLLECTION>"
+)
+
+
 def build_flat_inventory_request_xml(company, from_date, to_date):
     static_vars = [
         "<SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>",
@@ -200,33 +257,15 @@ def build_flat_inventory_request_xml(company, from_date, to_date):
         static_vars.append(f"<SVCURRENTCOMPANY>{escape(company)}</SVCURRENTCOMPANY>")
     return (
         "<ENVELOPE><HEADER><VERSION>1</VERSION><TALLYREQUEST>EXPORT</TALLYREQUEST>"
-        "<TYPE>COLLECTION</TYPE><ID>TXMLFlatInventoryRows</ID></HEADER><BODY><DESC>"
+        "<TYPE>DATA</TYPE><ID>TXMLInventoryRowsReport</ID></HEADER><BODY><DESC>"
         f"<STATICVARIABLES>{''.join(static_vars)}</STATICVARIABLES>"
-        "<TDL><TDLMESSAGE>"
-        "<COLLECTION NAME=\"TXMLBaseInventoryVouchers\"><TYPE>Voucher</TYPE>"
-        "<FETCH>Date, VoucherTypeName, VoucherNumber, Narration</FETCH>"
-        "</COLLECTION>"
-        "<COLLECTION NAME=\"TXMLFlatInventoryRows\"><SOURCECOLLECTION>TXMLBaseInventoryVouchers</SOURCECOLLECTION>"
-        "<WALK>All Inventory Entries</WALK>"
-        "<FETCH>StockItemName, BilledQty, Rate, Amount, TXMLDate, TXMLVoucherTypeName, TXMLVoucherNumber, "
-        "TXMLVoucherNarration, TXMLCompanyName, TXMLSignedQty, TXMLSignedAmount, TXMLGodownName, TXMLBatchName</FETCH>"
-        "<COMPUTE>TXMLDate:$..Date</COMPUTE>"
-        "<COMPUTE>TXMLVoucherTypeName:$..VoucherTypeName</COMPUTE>"
-        "<COMPUTE>TXMLVoucherNumber:$..VoucherNumber</COMPUTE>"
-        "<COMPUTE>TXMLVoucherNarration:$..Narration</COMPUTE>"
-        "<COMPUTE>TXMLCompanyName:##SVCurrentCompany</COMPUTE>"
-        "<COMPUTE>TXMLSignedQty:If $IsDeemedPositive Then $$Abs:$BilledQty Else $$Abs:$BilledQty * -1</COMPUTE>"
-        "<COMPUTE>TXMLSignedAmount:If $IsDeemedPositive Then $$Abs:$Amount Else $$Abs:$Amount * -1</COMPUTE>"
-        "<COMPUTE>TXMLGodownName:$GodownName</COMPUTE>"
-        "<COMPUTE>TXMLBatchName:$BatchName</COMPUTE>"
-        "</COLLECTION>"
-        "</TDLMESSAGE></TDL></DESC></BODY></ENVELOPE>"
+        f"<TDL><TDLMESSAGE>{INVENTORY_ROWS_TDL}</TDLMESSAGE></TDL></DESC></BODY></ENVELOPE>"
     )
 
 def append_flat_inventory_rows(root):
     before = len(rows)
     for inv in root.iter():
-        if strip_ns(inv.tag).upper() != "INVENTORYENTRY":
+        if strip_ns(inv.tag).upper() not in ("ROW", "INVENTORYENTRY"):
             continue
         item_name = direct_child_text(inv, "STOCKITEMNAME")
         v_type = direct_child_text(inv, "TXMLVOUCHERTYPENAME")
