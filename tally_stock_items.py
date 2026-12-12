@@ -74,6 +74,10 @@ COMPANY_NAME, FROM_DATE, TO_DATE = get_company_info()
 static_vars = ["<SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>"]
 if COMPANY_NAME:
     static_vars.append(f"<SVCURRENTCOMPANY>{escape(COMPANY_NAME)}</SVCURRENTCOMPANY>")
+# Pass the period explicitly: without it Tally values stock over whatever period an earlier
+# request (for example another Power BI script) left behind.
+if FROM_DATE.isdigit() and len(FROM_DATE) == 8 and TO_DATE.isdigit() and len(TO_DATE) == 8:
+    static_vars.append(f"<SVFROMDATE TYPE='Date'>{FROM_DATE}</SVFROMDATE><SVTODATE TYPE='Date'>{TO_DATE}</SVTODATE>")
 
 req_xml = (
     "<ENVELOPE><HEADER><VERSION>1</VERSION><TALLYREQUEST>EXPORT</TALLYREQUEST>"

@@ -77,7 +77,7 @@ RETURN hResult
 FUNCTION TallyLoadAll( cHost, cPort, cCompany, cFrom, cTo, bLog, bCancel )
    LOCAL hResult := {=>}, hInfo, hMeta, hPost, oDoc
    LOCAL aLedgers, aStock, aAll := {}, aVouchers := {}, aInventory := {}
-   LOCAL aChunks, aRows, aInvRows, aRow, aChunk, nMerge
+   LOCAL aChunks, aRows, aInvRows, aRow, aChunk, nMerge, hLedgerMap
 
    hResult[ "ok" ] := .F.
    hResult[ "error" ] := ""
@@ -120,6 +120,7 @@ FUNCTION TallyLoadAll( cHost, cPort, cCompany, cFrom, cTo, bLog, bCancel )
    oDoc := ParseTallyXml( hPost[ "text" ], @hResult )
    IF oDoc == NIL; RETURN hResult; ENDIF
    aLedgers := ParseLedgers( oDoc, hMeta[ "groups" ], cCompany, cFrom, cTo )
+   hLedgerMap := LedgerLookupMap( oDoc )
    EvalLog( bLog, "Ledgers parsed: " + LTrim( Str( Len( aLedgers ) ) ) + "." )
 
    aChunks := PeriodChunks( cFrom, cTo )
@@ -131,7 +132,7 @@ FUNCTION TallyLoadAll( cHost, cPort, cCompany, cFrom, cTo, bLog, bCancel )
       IF ! hPost[ "ok" ]; hResult[ "error" ] := hPost[ "error" ]; RETURN hResult; ENDIF
       oDoc := ParseTallyXml( hPost[ "text" ], @hResult )
       IF oDoc == NIL; RETURN hResult; ENDIF
-      aRows := ParseVoucherRows( oDoc, hMeta[ "vtypes" ], cCompany, cFrom, cTo )
+      aRows := ParseVoucherRows( oDoc, hMeta[ "vtypes" ], hLedgerMap, cCompany, cFrom, cTo )
       nMerge := 0
       FOR EACH aRow IN aRows
          nMerge++
@@ -149,7 +150,7 @@ FUNCTION TallyLoadAll( cHost, cPort, cCompany, cFrom, cTo, bLog, bCancel )
 
    IF Cancelled( bCancel ); RETURN CancelResult(); ENDIF
    EvalLog( bLog, "Fetching stock items." )
-   hPost := PostToTally( cHost, cPort, BuildStockRequest( cCompany ), 120000 )
+   hPost := PostToTally( cHost, cPort, BuildStockRequest( cCompany, cFrom, cTo ), 120000 )
    IF ! hPost[ "ok" ]; hResult[ "error" ] := hPost[ "error" ]; RETURN hResult; ENDIF
    oDoc := ParseTallyXml( hPost[ "text" ], @hResult )
    IF oDoc == NIL; RETURN hResult; ENDIF
@@ -363,14 +364,15 @@ STATIC FUNCTION ParseLedgers( oDoc, hGroups, cCompany, cFrom, cTo )
    NEXT
 RETURN aRows
 
-STATIC FUNCTION ParseVoucherRows( oDoc, hVTypes, cCompany, cFrom, cTo )
-   LOCAL aRows := {}, oNodes := oDoc:selectNodes( "//*[LEDGERNAME and AMOUNT]" ), oNode, n
+STATIC FUNCTION ParseVoucherRows( oDoc, hVTypes, hLedgerMap, cCompany, cFrom, cTo )
+   LOCAL aRows := {}, oNodes := oDoc:selectNodes( "//ROW" ), oNode, n
    LOCAL cLedger, cType, cBase, cCategory, cRaw, nRaw, nAmount, lDebit
-   LOCAL cOptional, cParty, cPrimary, aNature
+   LOCAL cOptional, cParty, cPrimary, aNature, hLed
    FOR n := 0 TO oNodes:length - 1
       IF n % 200 == 0; DO EVENTS; ENDIF
       oNode := oNodes:item( n )
       cLedger := FirstValue( oNode, { "LEDGERNAME" } )
+      hLed := hb_HGetDef( hLedgerMap, RawNodeText( oNode, "LEDGERNAME" ), NIL )
       cRaw := FirstValue( oNode, { "TXMLSIGNEDAMOUNT", "SIGNEDAMOUNT", "AMOUNT" } )
       nRaw := AmountValue( FirstValue( oNode, { "AMOUNT" } ) )
       nAmount := AmountValue( cRaw )
@@ -385,22 +387,71 @@ STATIC FUNCTION ParseVoucherRows( oDoc, hVTypes, cCompany, cFrom, cTo )
       cOptional := iif( Upper( cOptional ) == "YES", "Yes", "No" )
       cParty := FirstValue( oNode, { "TXMLPARTYLEDGERNAME", "PARTYLEDGERNAME" } )
       IF Empty( cParty ); cParty := "N/A"; ENDIF
-      cPrimary := FirstValue( oNode, { "TXMLENTRYPRIMARYGROUP", "ENTRYPRIMARYGROUP", "PRIMARYGROUP" } )
+      cPrimary := LedgerValue( hLed, "primary" )
       aNature := NatureFromPrimary( cPrimary, "" )
       AAdd( aRows, { ;
          FormatTallyDate( FirstValue( oNode, { "TXMLDATE", "DATE" } ) ), cType, cBase, ;
          FirstValue( oNode, { "TXMLVOUCHERNUMBER", "VOUCHERNUMBER" } ), cLedger, ;
-         FirstValue( oNode, { "TXMLENTRYLEDGERMASTERID", "ENTRYLEDGERMASTERID", "LEDMASTERID" } ), ;
+         LedgerValue( hLed, "masterid" ), ;
          NumToText( nAmount ), iif( lDebit, "Dr", "Cr" ), ;
          NumToText( iif( lDebit, Abs( nAmount ), 0 ) ), NumToText( iif( lDebit, 0, Abs( nAmount ) ) ), ;
-         FirstValue( oNode, { "TXMLENTRYPARENTLEDGER", "ENTRYPARENTLEDGER", "PARENTLEDGER" } ), ;
+         LedgerValue( hLed, "parent" ), ;
          cPrimary, aNature[ 1 ], aNature[ 2 ], "", cParty, ;
          FirstValue( oNode, { "TXMLPARTYGSTIN", "PARTYGSTIN" } ), ;
-         FirstValue( oNode, { "TXMLENTRYLEDGERGSTIN", "ENTRYLEDGERGSTIN", "LEDGERGSTIN" } ), ;
+         LedgerValue( hLed, "gstin" ), ;
          FirstValue( oNode, { "TXMLVOUCHERNARRATION", "NARRATION", "VOUCHERNARRATION" } ), cOptional, ;
          cCompany, FormatTallyDate( cFrom ), FormatTallyDate( cTo ), cCategory } )
    NEXT
 RETURN aRows
+
+/*
+ * Ledger values the voucher rows need, keyed by the ledger name exactly as stored
+ * (untrimmed). Names can differ only by a trailing space or line break (Excel imports),
+ * and Tally's own $MasterID:Ledger:$LedgerName lookup tells those apart, so must we.
+ */
+STATIC FUNCTION LedgerLookupMap( oDoc )
+   LOCAL hMap := {=>}, oNodes := oDoc:selectNodes( "//LEDGER" ), oNode, n, cKey, hLed
+   FOR n := 0 TO oNodes:length - 1
+      IF n % 200 == 0; DO EVENTS; ENDIF
+      oNode := oNodes:item( n )
+      cKey := RawAttribute( oNode, "NAME" )
+      IF Empty( AllTrim( cKey ) ); cKey := RawNodeText( oNode, "NAME" ); ENDIF
+      IF Empty( AllTrim( cKey ) ) .OR. hb_HHasKey( hMap, cKey ); LOOP; ENDIF
+      hLed := {=>}
+      hLed[ "masterid" ] := FirstValue( oNode, { "MASTERID" } )
+      hLed[ "parent" ] := FirstValue( oNode, { "PARENT" } )
+      hLed[ "primary" ] := FirstValue( oNode, { "PRIMARYGROUP" } )
+      hLed[ "gstin" ] := FirstValue( oNode, { "PARTYGSTIN" } )
+      hMap[ cKey ] := hLed
+   NEXT
+RETURN hMap
+
+STATIC FUNCTION LedgerValue( hLed, cKey )
+RETURN iif( hLed == NIL, "", hb_HGetDef( hLed, cKey, "" ) )
+
+/* Text of a child element without any trimming or whitespace normalisation. */
+STATIC FUNCTION RawNodeText( oNode, cName )
+   LOCAL oChild := XmlFirst( oNode, "./" + cName ), cText := "", n
+   IF oChild != NIL
+      BEGIN SEQUENCE WITH {|oErr| Break( oErr ) }
+         FOR n := 0 TO oChild:childNodes:length - 1
+            cText += hb_CStr( oChild:childNodes:item( n ):nodeValue )
+         NEXT
+      RECOVER
+         cText := ""
+      END SEQUENCE
+   ENDIF
+RETURN cText
+
+STATIC FUNCTION RawAttribute( oNode, cName )
+   LOCAL cValue := ""
+   BEGIN SEQUENCE WITH {|oErr| Break( oErr ) }
+      cValue := oNode:getAttribute( cName )
+      IF HB_ISNIL( cValue ); cValue := ""; ENDIF
+   RECOVER
+      cValue := ""
+   END SEQUENCE
+RETURN hb_CStr( cValue )
 
 STATIC FUNCTION ParseStockItems( oDoc, cCompany, cFrom, cTo )
    LOCAL aRows := {}, oNodes := oDoc:selectNodes( "//STOCKITEM" ), oNode, n, cName
@@ -444,46 +495,150 @@ RETURN Envelope( "MyLedgers", StaticVars( cCompany, "", "" ), ;
    "<COMPUTE>PrimaryGroup:$_PrimaryGroup</COMPUTE><COMPUTE>CurrencySymbol:$UnicodeSymbol:Currency:$CurrencyName</COMPUTE>" + ;
    "<COMPUTE>CurrencyOriginalSymbol:$OriginalSymbol:Currency:$CurrencyName</COMPUTE></COLLECTION>" )
 
+/*
+ * Voucher ledger entries: the same WALK collection as before, exported through a
+ * TYPE=Data report (Form/Part/Line/Field) instead of a TYPE=Collection object dump.
+ * Each field reproduces the collection's raw XML value (dates yyyymmdd, signed plain
+ * amounts), so ParseVoucherRows reads exactly what it read before. The four per-entry
+ * Ledger lookups (MasterID, Parent, _PrimaryGroup, PartyGSTIN) are no longer asked of
+ * Tally; they come from the ledger export already fetched (see LedgerLookupMap).
+ * The chunk itself is selected by PeriodFilter, see SafeFromDate.
+ */
 STATIC FUNCTION BuildVoucherRequest( cCompany, cFrom, cTo )
-RETURN Envelope( "TXMLFlatVoucherRows", StaticVars( cCompany, cFrom, cTo ), ;
-   "<COLLECTION NAME='TXMLBaseVouchers'><TYPE>Voucher</TYPE>" + ;
-   "<FETCH>Date, VoucherTypeName, VoucherNumber, Narration, PartyLedgerName, PartyGSTIN, IsOptional</FETCH></COLLECTION>" + ;
-   "<COLLECTION NAME='TXMLFlatVoucherRows'><SOURCECOLLECTION>TXMLBaseVouchers</SOURCECOLLECTION><WALK>All Ledger Entries</WALK>" + ;
-   "<FETCH>LedgerName, Amount, IsDeemedPositive, TXMLDate, TXMLVoucherTypeName, TXMLVoucherNumber, TXMLPartyLedgerName, TXMLPartyGSTIN, TXMLVoucherNarration, TXMLSignedAmount, TXMLDebitAmount, TXMLCreditAmount, TXMLDrCr, TXMLEntryLedgerMasterID, TXMLEntryParentLedger, TXMLEntryPrimaryGroup, TXMLEntryLedgerGSTIN, TXMLStatusOptional, TXMLCompanyName</FETCH>" + ;
-   "<COMPUTE>TXMLDate:$..Date</COMPUTE><COMPUTE>TXMLVoucherTypeName:$..VoucherTypeName</COMPUTE>" + ;
-   "<COMPUTE>TXMLVoucherNumber:$..VoucherNumber</COMPUTE><COMPUTE>TXMLPartyLedgerName:If NOT $$IsEmpty:$..PartyLedgerName Then $..PartyLedgerName Else &quot;N/A&quot;</COMPUTE>" + ;
-   "<COMPUTE>TXMLPartyGSTIN:$..PartyGSTIN</COMPUTE><COMPUTE>TXMLVoucherNarration:$..Narration</COMPUTE>" + ;
-   "<COMPUTE>TXMLSignedAmount:If ($IsDeemedPositive OR $Amount &lt; 0) Then $$Abs:$Amount * -1 Else $$Abs:$Amount</COMPUTE>" + ;
-   "<COMPUTE>TXMLDebitAmount:If ($IsDeemedPositive OR $Amount &lt; 0) Then $$Abs:$Amount Else 0</COMPUTE>" + ;
-   "<COMPUTE>TXMLCreditAmount:If ($IsDeemedPositive OR $Amount &lt; 0) Then 0 Else $$Abs:$Amount</COMPUTE>" + ;
-   "<COMPUTE>TXMLDrCr:If ($IsDeemedPositive OR $Amount &lt; 0) Then &quot;Dr&quot; Else &quot;Cr&quot;</COMPUTE>" + ;
-   "<COMPUTE>TXMLEntryLedgerMasterID:$MasterID:Ledger:$LedgerName</COMPUTE><COMPUTE>TXMLEntryParentLedger:$Parent:Ledger:$LedgerName</COMPUTE>" + ;
-   "<COMPUTE>TXMLEntryPrimaryGroup:$_PrimaryGroup:Ledger:$LedgerName</COMPUTE><COMPUTE>TXMLEntryLedgerGSTIN:$PartyGSTIN:Ledger:$LedgerName</COMPUTE>" + ;
-   "<COMPUTE>TXMLStatusOptional:If $..IsOptional Then &quot;Yes&quot; Else &quot;No&quot;</COMPUTE><COMPUTE>TXMLCompanyName:##SVCurrentCompany</COMPUTE>" + ;
-   "</COLLECTION>" )
+RETURN EnvelopeData( "TXMLVoucherRowsReport", StaticVars( cCompany, SafeFromDate( cFrom ), SafeToDate( cTo ) ), ;
+      "<REPORT NAME='TXMLVoucherRowsReport'><FORMS>TXMLVoucherRowsReport</FORMS></REPORT><FORM NAME='TXMLVoucherRowsReport'>" + ;
+      "<PARTS>TXMLVoucherRowsReport</PARTS><XMLTAG>DATA</XMLTAG></FORM><PART NAME='TXMLVoucherRowsReport'><LINES>TXMLVoucherRowsReport</LINES>" + ;
+      "<REPEAT>TXMLVoucherRowsReport : TXMLFlatVoucherRows</REPEAT><SCROLLED>Vertical</SCROLLED></PART><LINE NAME='TXMLVoucherRowsReport'>" + ;
+      "<FIELDS>TXMLF0,TXMLF1,TXMLF2,TXMLF3,TXMLF4,TXMLF5,TXMLF6,TXMLF7,TXMLF8,TXMLF9,TXMLF10,TXMLF11,TXMLF12,TXMLF13,TXMLF14</FIELDS><XMLTAG>ROW</XMLTAG>" + ;
+      "</LINE><FIELD NAME='TXMLF0'><SET>$LedgerName</SET><XMLTAG>LEDGERNAME</XMLTAG></FIELD><FIELD NAME='TXMLF1'><SET>if $$IsEmpty:$Amount then &quot;&quot; " + ;
+      "else if ($$IsDebit:$Amount AND NOT (NOT " + ;
+      "$$IsEqual:($$String:$Amount:&quot;NoComma&quot;):($$StringFindAndReplace:($$String:$Amount:&quot;NoComma&quot;):&quot;(-)&quot;:&quot;&quot;))) OR " + ;
+      "(NOT $$IsDebit:$Amount AND (NOT " + ;
+      "$$IsEqual:($$String:$Amount:&quot;NoComma&quot;):($$StringFindAndReplace:($$String:$Amount:&quot;NoComma&quot;):&quot;(-)&quot;:&quot;&quot;))) then " + ;
+      "&quot;-&quot; + $$StringFindAndReplace:($$String:$Amount:&quot;NoComma&quot;):&quot;(-)&quot;:&quot;&quot; else " + ;
+      "$$StringFindAndReplace:($$String:$Amount:&quot;NoComma&quot;):&quot;(-)&quot;:&quot;&quot;</SET><XMLTAG>AMOUNT</XMLTAG></FIELD><FIELD NAME='TXMLF2'>" + ;
+      "<SET>$IsDeemedPositive</SET><XMLTAG>ISDEEMEDPOSITIVE</XMLTAG></FIELD><FIELD NAME='TXMLF3'><SET>$$PyrlYYYYMMDDFormat:$TXMLDate:&quot;&quot;</SET>" + ;
+      "<XMLTAG>TXMLDATE</XMLTAG></FIELD><FIELD NAME='TXMLF4'><SET>$TXMLVoucherTypeName</SET><XMLTAG>TXMLVOUCHERTYPENAME</XMLTAG></FIELD><FIELD NAME='TXMLF5'>" + ;
+      "<SET>$TXMLVoucherNumber</SET><XMLTAG>TXMLVOUCHERNUMBER</XMLTAG></FIELD><FIELD NAME='TXMLF6'><SET>$TXMLPartyLedgerName</SET>" + ;
+      "<XMLTAG>TXMLPARTYLEDGERNAME</XMLTAG></FIELD><FIELD NAME='TXMLF7'><SET>$TXMLPartyGSTIN</SET><XMLTAG>TXMLPARTYGSTIN</XMLTAG></FIELD><FIELD " + ;
+      "NAME='TXMLF8'><SET>$TXMLVoucherNarration</SET><XMLTAG>TXMLVOUCHERNARRATION</XMLTAG></FIELD><FIELD NAME='TXMLF9'>" + ;
+      "<SET>$$StringFindAndReplace:($$String:$TXMLSignedAmount:&quot;NoComma&quot;):&quot;(-)&quot;:&quot;-&quot;</SET><XMLTAG>TXMLSIGNEDAMOUNT</XMLTAG>" + ;
+      "</FIELD><FIELD NAME='TXMLF10'><SET>$$StringFindAndReplace:($$String:$TXMLDebitAmount:&quot;NoComma&quot;):&quot;(-)&quot;:&quot;-&quot;</SET>" + ;
+      "<XMLTAG>TXMLDEBITAMOUNT</XMLTAG></FIELD><FIELD NAME='TXMLF11'>" + ;
+      "<SET>$$StringFindAndReplace:($$String:$TXMLCreditAmount:&quot;NoComma&quot;):&quot;(-)&quot;:&quot;-&quot;</SET><XMLTAG>TXMLCREDITAMOUNT</XMLTAG>" + ;
+      "</FIELD><FIELD NAME='TXMLF12'><SET>$TXMLDrCr</SET><XMLTAG>TXMLDRCR</XMLTAG></FIELD><FIELD NAME='TXMLF13'><SET>$TXMLStatusOptional</SET>" + ;
+      "<XMLTAG>TXMLSTATUSOPTIONAL</XMLTAG></FIELD><FIELD NAME='TXMLF14'><SET>$TXMLCompanyName</SET><XMLTAG>TXMLCOMPANYNAME</XMLTAG></FIELD><COLLECTION " + ;
+      "NAME='TXMLBaseVouchers'><TYPE>Voucher</TYPE><FETCH>Date, VoucherTypeName, VoucherNumber, Narration, PartyLedgerName, PartyGSTIN, IsOptional</FETCH>" + ;
+      "<FILTER>TXMLInPeriod</FILTER></COLLECTION><COLLECTION NAME='TXMLFlatVoucherRows'><SOURCECOLLECTION>TXMLBaseVouchers</SOURCECOLLECTION><WALK>All " + ;
+      "Ledger Entries</WALK><FETCH>LedgerName, Amount, IsDeemedPositive, TXMLDate, TXMLVoucherTypeName, TXMLVoucherNumber, TXMLPartyLedgerName, " + ;
+      "TXMLPartyGSTIN, TXMLVoucherNarration, TXMLSignedAmount, TXMLDebitAmount, TXMLCreditAmount, TXMLDrCr, TXMLStatusOptional, TXMLCompanyName</FETCH>" + ;
+      "<COMPUTE>TXMLDate:$..Date</COMPUTE><COMPUTE>TXMLVoucherTypeName:$..VoucherTypeName</COMPUTE><COMPUTE>TXMLVoucherNumber:$..VoucherNumber</COMPUTE>" + ;
+      "<COMPUTE>TXMLPartyLedgerName:If NOT $$IsEmpty:$..PartyLedgerName Then $..PartyLedgerName Else &quot;N/A&quot;</COMPUTE>" + ;
+      "<COMPUTE>TXMLPartyGSTIN:$..PartyGSTIN</COMPUTE><COMPUTE>TXMLVoucherNarration:$..Narration</COMPUTE><COMPUTE>TXMLSignedAmount:If ($IsDeemedPositive OR " + ;
+      "$Amount &lt; 0) Then $$Abs:$Amount * -1 Else $$Abs:$Amount</COMPUTE><COMPUTE>TXMLDebitAmount:If ($IsDeemedPositive OR $Amount &lt; 0) Then " + ;
+      "$$Abs:$Amount Else 0</COMPUTE><COMPUTE>TXMLCreditAmount:If ($IsDeemedPositive OR $Amount &lt; 0) Then 0 Else $$Abs:$Amount</COMPUTE>" + ;
+      "<COMPUTE>TXMLDrCr:If ($IsDeemedPositive OR $Amount &lt; 0) Then &quot;Dr&quot; Else &quot;Cr&quot;</COMPUTE><COMPUTE>TXMLStatusOptional:If " + ;
+      "$..IsOptional Then &quot;Yes&quot; Else &quot;No&quot;</COMPUTE><COMPUTE>TXMLCompanyName:##SVCurrentCompany</COMPUTE></COLLECTION>" + ;
+      PeriodFilter( cFrom, cTo ) )
 
-STATIC FUNCTION BuildStockRequest( cCompany )
-RETURN Envelope( "MyStockItems", StaticVars( cCompany, "", "" ), ;
+/*
+ * The export period is passed explicitly: without it Tally values stock over whatever
+ * period an earlier request left behind, so the result depended on what ran before.
+ */
+STATIC FUNCTION BuildStockRequest( cCompany, cFrom, cTo )
+RETURN Envelope( "MyStockItems", StaticVars( cCompany, cFrom, cTo ), ;
    "<COLLECTION NAME='MyStockItems'><TYPE>StockItem</TYPE>" + ;
    "<FETCH>Name, Parent, Category, LedgerName, OpeningBalance, OpeningValue, BasicValue, BasicQty, OpeningRate</FETCH>" + ;
    "<COMPUTE>ClosingBalance:$_ClosingBalance</COMPUTE><COMPUTE>ClosingValue:$_ClosingValue</COMPUTE>" + ;
    "<COMPUTE>ClosingRate:$_ClosingRate</COMPUTE></COLLECTION>" )
 
+/*
+ * Inventory entries: same WALK, exported as a TYPE=Data report. Amounts are signed
+ * base-currency values (forex lines included); the rate is the base-currency rate.
+ */
 STATIC FUNCTION BuildInventoryRequest( cCompany, cFrom, cTo )
-RETURN Envelope( "TXMLFlatInventoryRows", StaticVars( cCompany, cFrom, cTo ), ;
-   "<COLLECTION NAME='TXMLBaseInventoryVouchers'><TYPE>Voucher</TYPE><FETCH>Date, VoucherTypeName, VoucherNumber, Narration</FETCH></COLLECTION>" + ;
-   "<COLLECTION NAME='TXMLFlatInventoryRows'><SOURCECOLLECTION>TXMLBaseInventoryVouchers</SOURCECOLLECTION><WALK>All Inventory Entries</WALK>" + ;
-   "<FETCH>StockItemName, BilledQty, Rate, Amount, TXMLDate, TXMLVoucherTypeName, TXMLVoucherNumber, TXMLVoucherNarration, TXMLCompanyName, TXMLSignedQty, TXMLSignedAmount, TXMLGodownName, TXMLBatchName</FETCH>" + ;
-   "<COMPUTE>TXMLDate:$..Date</COMPUTE><COMPUTE>TXMLVoucherTypeName:$..VoucherTypeName</COMPUTE><COMPUTE>TXMLVoucherNumber:$..VoucherNumber</COMPUTE>" + ;
-   "<COMPUTE>TXMLVoucherNarration:$..Narration</COMPUTE><COMPUTE>TXMLCompanyName:##SVCurrentCompany</COMPUTE>" + ;
-   "<COMPUTE>TXMLSignedQty:If $IsDeemedPositive Then $$Abs:$BilledQty Else $$Abs:$BilledQty * -1</COMPUTE>" + ;
-   "<COMPUTE>TXMLSignedAmount:If $IsDeemedPositive Then $$Abs:$Amount Else $$Abs:$Amount * -1</COMPUTE>" + ;
-   "<COMPUTE>TXMLGodownName:$GodownName</COMPUTE><COMPUTE>TXMLBatchName:$BatchName</COMPUTE></COLLECTION>" )
+RETURN EnvelopeData( "TXMLInventoryRowsReport", StaticVars( cCompany, SafeFromDate( cFrom ), SafeToDate( cTo ) ), ;
+      "<REPORT NAME='TXMLInventoryRowsReport'><FORMS>TXMLInventoryRowsReport</FORMS></REPORT><FORM NAME='TXMLInventoryRowsReport'>" + ;
+      "<PARTS>TXMLInventoryRowsReport</PARTS><XMLTAG>DATA</XMLTAG></FORM><PART NAME='TXMLInventoryRowsReport'><LINES>TXMLInventoryRowsReport</LINES>" + ;
+      "<REPEAT>TXMLInventoryRowsReport : TXMLFlatInventoryRows</REPEAT><SCROLLED>Vertical</SCROLLED></PART><LINE NAME='TXMLInventoryRowsReport'>" + ;
+      "<FIELDS>TXMLF0,TXMLF1,TXMLF2,TXMLF3,TXMLF4,TXMLF5,TXMLF6,TXMLF7,TXMLF8,TXMLF9,TXMLF10,TXMLF11,TXMLF12</FIELDS><XMLTAG>ROW</XMLTAG></LINE><FIELD " + ;
+      "NAME='TXMLF0'><SET>$StockItemName</SET><XMLTAG>STOCKITEMNAME</XMLTAG></FIELD><FIELD NAME='TXMLF1'><SET>if $$IsEmpty:$BilledQty then &quot;&quot; else " + ;
+      "$$StringFindAndReplace:(&quot; &quot; + $$String:$BilledQty:&quot;NoComma&quot;):&quot; (-)&quot;:&quot;-&quot;</SET><XMLTAG>BILLEDQTY</XMLTAG>" + ;
+      "</FIELD><FIELD NAME='TXMLF2'><SET>if $$IsEmpty:$Rate then &quot;&quot; else $$String:($$BaseValue:$Rate):&quot;NoComma&quot;</SET>" + ;
+      "<XMLTAG>RATE</XMLTAG></FIELD><FIELD NAME='TXMLF3'><SET>if $$IsEmpty:$Amount then &quot;&quot; else if ($$IsDebit:$Amount AND NOT (NOT " + ;
+      "$$IsEqual:($$String:$Amount:&quot;NoComma&quot;):($$StringFindAndReplace:($$String:$Amount:&quot;NoComma&quot;):&quot;(-)&quot;:&quot;&quot;))) OR " + ;
+      "(NOT $$IsDebit:$Amount AND (NOT " + ;
+      "$$IsEqual:($$String:$Amount:&quot;NoComma&quot;):($$StringFindAndReplace:($$String:$Amount:&quot;NoComma&quot;):&quot;(-)&quot;:&quot;&quot;))) then " + ;
+      "&quot;-&quot; + $$StringFindAndReplace:($$String:$Amount:&quot;NoComma&quot;):&quot;(-)&quot;:&quot;&quot; else " + ;
+      "$$StringFindAndReplace:($$String:$Amount:&quot;NoComma&quot;):&quot;(-)&quot;:&quot;&quot;</SET><XMLTAG>AMOUNT</XMLTAG></FIELD><FIELD NAME='TXMLF4'>" + ;
+      "<SET>$$PyrlYYYYMMDDFormat:$TXMLDate:&quot;&quot;</SET><XMLTAG>TXMLDATE</XMLTAG></FIELD><FIELD NAME='TXMLF5'><SET>$TXMLVoucherTypeName</SET>" + ;
+      "<XMLTAG>TXMLVOUCHERTYPENAME</XMLTAG></FIELD><FIELD NAME='TXMLF6'><SET>$TXMLVoucherNumber</SET><XMLTAG>TXMLVOUCHERNUMBER</XMLTAG></FIELD><FIELD " + ;
+      "NAME='TXMLF7'><SET>$TXMLVoucherNarration</SET><XMLTAG>TXMLVOUCHERNARRATION</XMLTAG></FIELD><FIELD NAME='TXMLF8'><SET>$TXMLCompanyName</SET>" + ;
+      "<XMLTAG>TXMLCOMPANYNAME</XMLTAG></FIELD><FIELD NAME='TXMLF9'><SET>if $$IsEmpty:$TXMLSignedQty then &quot;&quot; else $$StringFindAndReplace:(&quot; " + ;
+      "&quot; + $$String:$TXMLSignedQty:&quot;NoComma&quot;):&quot; (-)&quot;:&quot;-&quot;</SET><XMLTAG>TXMLSIGNEDQTY</XMLTAG></FIELD><FIELD NAME='TXMLF10'>" + ;
+      "<SET>if $$IsEmpty:$TXMLSignedAmount then &quot;&quot; else if ($$IsDebit:$TXMLSignedAmount AND NOT (NOT " + ;
+      "$$IsEqual:($$String:$TXMLSignedAmount:&quot;NoComma&quot;):($$StringFindAndReplace:($$String:$TXMLSignedAmount:&quot;NoComma&quot;):&quot;(-)&quot;:&quot;&quot;))) " + ;
+      "OR (NOT $$IsDebit:$TXMLSignedAmount AND (NOT " + ;
+      "$$IsEqual:($$String:$TXMLSignedAmount:&quot;NoComma&quot;):($$StringFindAndReplace:($$String:$TXMLSignedAmount:&quot;NoComma&quot;):&quot;(-)&quot;:&quot;&quot;))) " + ;
+      "then &quot;-&quot; + $$StringFindAndReplace:($$String:$TXMLSignedAmount:&quot;NoComma&quot;):&quot;(-)&quot;:&quot;&quot; else " + ;
+      "$$StringFindAndReplace:($$String:$TXMLSignedAmount:&quot;NoComma&quot;):&quot;(-)&quot;:&quot;&quot;</SET><XMLTAG>TXMLSIGNEDAMOUNT</XMLTAG></FIELD>" + ;
+      "<FIELD NAME='TXMLF11'><SET>$TXMLGodownName</SET><XMLTAG>TXMLGODOWNNAME</XMLTAG></FIELD><FIELD NAME='TXMLF12'><SET>$TXMLBatchName</SET>" + ;
+      "<XMLTAG>TXMLBATCHNAME</XMLTAG></FIELD><COLLECTION NAME='TXMLBaseInventoryVouchers'><TYPE>Voucher</TYPE><FETCH>Date, VoucherTypeName, VoucherNumber, " + ;
+      "Narration</FETCH><FILTER>TXMLInPeriod</FILTER></COLLECTION><COLLECTION NAME='TXMLFlatInventoryRows'>" + ;
+      "<SOURCECOLLECTION>TXMLBaseInventoryVouchers</SOURCECOLLECTION><WALK>All Inventory Entries</WALK><FETCH>StockItemName, BilledQty, Rate, Amount, " + ;
+      "TXMLDate, TXMLVoucherTypeName, TXMLVoucherNumber, TXMLVoucherNarration, TXMLCompanyName, TXMLSignedQty, TXMLSignedAmount, TXMLGodownName, " + ;
+      "TXMLBatchName</FETCH><COMPUTE>TXMLDate:$..Date</COMPUTE><COMPUTE>TXMLVoucherTypeName:$..VoucherTypeName</COMPUTE>" + ;
+      "<COMPUTE>TXMLVoucherNumber:$..VoucherNumber</COMPUTE><COMPUTE>TXMLVoucherNarration:$..Narration</COMPUTE>" + ;
+      "<COMPUTE>TXMLCompanyName:##SVCurrentCompany</COMPUTE><COMPUTE>TXMLSignedQty:If $IsDeemedPositive Then $$Abs:$BilledQty Else $$Abs:$BilledQty * " + ;
+      "-1</COMPUTE><COMPUTE>TXMLSignedAmount:If $IsDeemedPositive Then $$Abs:$Amount Else $$Abs:$Amount * -1</COMPUTE>" + ;
+      "<COMPUTE>TXMLGodownName:$GodownName</COMPUTE><COMPUTE>TXMLBatchName:$BatchName</COMPUTE></COLLECTION>" + ;
+      PeriodFilter( cFrom, cTo ) )
+
+/*
+ * Tally in Educational mode accepts dates only on the 1st, 2nd and 31st of a month; any
+ * other SVTODATE is silently dropped and the request runs on a period left over from an
+ * earlier request. So the period sent to Tally is widened to dates it always accepts
+ * (start back to the 1st/2nd, end forward to the 31st or the next 1st), and the exact
+ * chunk is chosen by PeriodFilter, which compares dates as yyyymmdd numbers and needs no
+ * date parsing. On a licensed Tally the result is the same.
+ */
+STATIC FUNCTION SafeFromDate( cDate )
+   LOCAL d := hb_SToD( TallyRequestDate( cDate ) )
+   IF Empty( d ) .OR. Day( d ) <= 2 .OR. Day( d ) == 31
+      RETURN cDate
+   ENDIF
+RETURN DToS( d - Day( d ) + 2 )
+
+STATIC FUNCTION SafeToDate( cDate )
+   LOCAL d := hb_SToD( TallyRequestDate( cDate ) ), dEom
+   IF Empty( d ) .OR. Day( d ) <= 2 .OR. Day( d ) == 31
+      RETURN cDate
+   ENDIF
+   dEom := d + 32 - Day( d )
+   dEom := dEom - Day( dEom )
+   IF Day( dEom ) == 31
+      RETURN DToS( dEom )
+   ENDIF
+RETURN DToS( dEom + 1 )
+
+STATIC FUNCTION PeriodFilter( cFrom, cTo )
+   LOCAL cF := TallyRequestDate( cFrom ), cT := TallyRequestDate( cTo ), cDay
+   LOCAL cExpr := "Yes"
+   IF Len( cF ) == 8 .AND. Len( cT ) == 8 .AND. ! Empty( hb_SToD( cF ) ) .AND. ! Empty( hb_SToD( cT ) )
+      cDay := "$$Number:($$PyrlYYYYMMDDFormat:$Date:&quot;&quot;)"
+      cExpr := cDay + " &gt;= " + cF + " AND " + cDay + " &lt;= " + cT
+   ENDIF
+RETURN "<SYSTEM TYPE='Formulae' NAME='TXMLInPeriod'>" + cExpr + "</SYSTEM>"
 
 STATIC FUNCTION Envelope( cId, cStatic, cCollections )
 RETURN "<ENVELOPE><HEADER><VERSION>1</VERSION><TALLYREQUEST>EXPORT</TALLYREQUEST><TYPE>COLLECTION</TYPE><ID>" + cId + ;
    "</ID></HEADER><BODY><DESC><STATICVARIABLES>" + cStatic + "</STATICVARIABLES><TDL><TDLMESSAGE>" + ;
    cCollections + "</TDLMESSAGE></TDL></DESC></BODY></ENVELOPE>"
+
+STATIC FUNCTION EnvelopeData( cReport, cStatic, cTdl )
+RETURN "<ENVELOPE><HEADER><VERSION>1</VERSION><TALLYREQUEST>EXPORT</TALLYREQUEST><TYPE>DATA</TYPE><ID>" + cReport + ;
+   "</ID></HEADER><BODY><DESC><STATICVARIABLES>" + cStatic + "</STATICVARIABLES><TDL><TDLMESSAGE>" + ;
+   cTdl + "</TDLMESSAGE></TDL></DESC></BODY></ENVELOPE>"
 
 STATIC FUNCTION StaticVars( cCompany, cFrom, cTo )
    LOCAL cXml := "<SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>"
