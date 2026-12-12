@@ -1,7 +1,7 @@
 #include "hmg.ch"
 
 #define APP_TITLE "Tally HMG Exporter"
-#define APP_VERSION "1.0.5"
+#define APP_VERSION "1.1.0"
 #define PROJECT_URL "https://github.com/SRathinaGiri/TallyPy/tree/main/HMG"
 STATIC s_hBundle := {=>}
 STATIC s_lBusy := .F.
