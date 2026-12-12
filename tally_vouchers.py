@@ -290,17 +290,44 @@ def split_period(start_date, end_date, mode):
     return chunks
 
 
+# Tally in Educational mode accepts dates only on the 1st, 2nd and 31st of a month; any other
+# SVTODATE is silently dropped and the request runs on a period left over from an earlier
+# request. So the period sent to Tally is widened to dates it always accepts, and the exact
+# chunk is chosen by a filter comparing dates as yyyymmdd numbers (no date parsing needed).
+# On a licensed Tally the result is the same.
+def safe_period(from_date, to_date):
+    start, end = parse_tally_date_value(from_date), parse_tally_date_value(to_date)
+    if not start or not end:
+        return tally_request_date(from_date), tally_request_date(to_date)
+    if start.day not in (1, 2, 31):
+        start = start.replace(day=2)
+    if end.day not in (1, 2, 31):
+        last = calendar.monthrange(end.year, end.month)[1]
+        end = end.replace(day=31) if last == 31 else end.replace(day=last) + timedelta(days=1)
+    return start.strftime("%Y%m%d"), end.strftime("%Y%m%d")
+
+
+def period_filter_xml(from_date, to_date):
+    start, end = parse_tally_date_value(from_date), parse_tally_date_value(to_date)
+    expr = "Yes"
+    if start and end:
+        day = "$$Number:($$PyrlYYYYMMDDFormat:$Date:&quot;&quot;)"
+        expr = f"{day} &gt;= {start.strftime('%Y%m%d')} AND {day} &lt;= {end.strftime('%Y%m%d')}"
+    return f"<SYSTEM TYPE='Formulae' NAME='TXMLInPeriod'>{expr}</SYSTEM>"
+
+
 def build_voucher_probe_request_xml(company, from_date, to_date):
     static_vars = [
         "<SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>",
         f"<SVCURRENTCOMPANY>{escape(company)}</SVCURRENTCOMPANY>",
-        f"<SVFROMDATE TYPE='Date'>{escape(tally_request_date(from_date))}</SVFROMDATE>",
-        f"<SVTODATE TYPE='Date'>{escape(tally_request_date(to_date))}</SVTODATE>",
+        f"<SVFROMDATE TYPE='Date'>{escape(safe_period(from_date, to_date)[0])}</SVFROMDATE>",
+        f"<SVTODATE TYPE='Date'>{escape(safe_period(from_date, to_date)[1])}</SVTODATE>",
     ]
     return (
         f"<ENVELOPE><HEADER><VERSION>1</VERSION><TALLYREQUEST>EXPORT</TALLYREQUEST><TYPE>COLLECTION</TYPE><ID>MyVoucherProbe</ID></HEADER>"
         f"<BODY><DESC><STATICVARIABLES>{''.join(static_vars)}</STATICVARIABLES><TDL><TDLMESSAGE>"
-        f"<COLLECTION NAME=\"MyVoucherProbe\"><TYPE>Voucher</TYPE><FETCH>Date, MasterID, VoucherTypeName</FETCH></COLLECTION>"
+        f"<COLLECTION NAME=\"MyVoucherProbe\"><TYPE>Voucher</TYPE><FETCH>Date, MasterID, VoucherTypeName</FETCH><FILTER>TXMLInPeriod</FILTER></COLLECTION>"
+        f"{period_filter_xml(from_date, to_date)}"
         f"</TDLMESSAGE></TDL></DESC></BODY></ENVELOPE>"
     )
 
@@ -334,7 +361,7 @@ def fetch_xml_cached(url, xml_text, company, table_name, from_date, to_date):
     if os.environ.get("TALLYXML_DISABLE_CACHE") == "1":
         return post_to_tally(url, xml_text)
     cache_root = os.path.join(os.getcwd(), ".tally_cache")
-    key_text = "|".join([clean_text(company), table_name, clean_text(from_date), clean_text(to_date), "xml-v4"])
+    key_text = "|".join([clean_text(company), table_name, clean_text(from_date), clean_text(to_date), "xml-v5"])
     path = os.path.join(cache_root, hashlib.sha1(key_text.encode("utf-8", errors="ignore")).hexdigest() + ".xml")
     if os.path.exists(path):
         with open(path, "r", encoding="utf-8", errors="replace") as handle:
@@ -382,9 +409,9 @@ VOUCHER_ROWS_TDL = (
     "</FIELD><FIELD NAME='TXMLF12'><SET>$TXMLDrCr</SET><XMLTAG>TXMLDRCR</XMLTAG></FIELD><FIELD NAME='TXMLF13'><SET>$TXMLStatusOptional</SET>"
     "<XMLTAG>TXMLSTATUSOPTIONAL</XMLTAG></FIELD><FIELD NAME='TXMLF14'><SET>$TXMLCompanyName</SET><XMLTAG>TXMLCOMPANYNAME</XMLTAG></FIELD><COLLECTION "
     "NAME='TXMLBaseVouchers'><TYPE>Voucher</TYPE><FETCH>Date, VoucherTypeName, VoucherNumber, Narration, PartyLedgerName, PartyGSTIN, IsOptional</FETCH>"
-    "</COLLECTION><COLLECTION NAME='TXMLFlatVoucherRows'><SOURCECOLLECTION>TXMLBaseVouchers</SOURCECOLLECTION><WALK>All Ledger Entries</WALK>"
-    "<FETCH>LedgerName, Amount, IsDeemedPositive, TXMLDate, TXMLVoucherTypeName, TXMLVoucherNumber, TXMLPartyLedgerName, TXMLPartyGSTIN, "
-    "TXMLVoucherNarration, TXMLSignedAmount, TXMLDebitAmount, TXMLCreditAmount, TXMLDrCr, TXMLStatusOptional, TXMLCompanyName</FETCH>"
+    "<FILTER>TXMLInPeriod</FILTER></COLLECTION><COLLECTION NAME='TXMLFlatVoucherRows'><SOURCECOLLECTION>TXMLBaseVouchers</SOURCECOLLECTION><WALK>All "
+    "Ledger Entries</WALK><FETCH>LedgerName, Amount, IsDeemedPositive, TXMLDate, TXMLVoucherTypeName, TXMLVoucherNumber, TXMLPartyLedgerName, "
+    "TXMLPartyGSTIN, TXMLVoucherNarration, TXMLSignedAmount, TXMLDebitAmount, TXMLCreditAmount, TXMLDrCr, TXMLStatusOptional, TXMLCompanyName</FETCH>"
     "<COMPUTE>TXMLDate:$..Date</COMPUTE><COMPUTE>TXMLVoucherTypeName:$..VoucherTypeName</COMPUTE><COMPUTE>TXMLVoucherNumber:$..VoucherNumber</COMPUTE>"
     "<COMPUTE>TXMLPartyLedgerName:If NOT $$IsEmpty:$..PartyLedgerName Then $..PartyLedgerName Else &quot;N/A&quot;</COMPUTE>"
     "<COMPUTE>TXMLPartyGSTIN:$..PartyGSTIN</COMPUTE><COMPUTE>TXMLVoucherNarration:$..Narration</COMPUTE><COMPUTE>TXMLSignedAmount:If ($IsDeemedPositive OR "
@@ -396,11 +423,12 @@ VOUCHER_ROWS_TDL = (
 
 
 def build_flat_voucher_request_xml(company, from_date, to_date):
+    sv_from, sv_to = safe_period(from_date, to_date)
     return (
         f"<ENVELOPE><HEADER><VERSION>1</VERSION><TALLYREQUEST>EXPORT</TALLYREQUEST><TYPE>DATA</TYPE><ID>TXMLVoucherRowsReport</ID></HEADER>"
         f"<BODY><DESC><STATICVARIABLES><SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT><SVCURRENTCOMPANY>{escape(company)}</SVCURRENTCOMPANY>"
-        f"<SVFROMDATE TYPE='Date'>{escape(tally_request_date(from_date))}</SVFROMDATE><SVTODATE TYPE='Date'>{escape(tally_request_date(to_date))}</SVTODATE></STATICVARIABLES>"
-        f"<TDL><TDLMESSAGE>{VOUCHER_ROWS_TDL}</TDLMESSAGE></TDL></DESC></BODY></ENVELOPE>"
+        f"<SVFROMDATE TYPE='Date'>{escape(sv_from)}</SVFROMDATE><SVTODATE TYPE='Date'>{escape(sv_to)}</SVTODATE></STATICVARIABLES>"
+        f"<TDL><TDLMESSAGE>{VOUCHER_ROWS_TDL}{period_filter_xml(from_date, to_date)}</TDLMESSAGE></TDL></DESC></BODY></ENVELOPE>"
     )
 
 
