@@ -377,7 +377,9 @@ STATIC FUNCTION ParseVoucherRows( oDoc, hVTypes, hLedgerMap, cCompany, cFrom, cT
       nRaw := AmountValue( FirstValue( oNode, { "AMOUNT" } ) )
       nAmount := AmountValue( cRaw )
       IF Empty( cLedger ) .OR. ( Abs( nRaw ) < 0.000001 .AND. Abs( nAmount ) < 0.000001 ); LOOP; ENDIF
-      lDebit := Upper( FirstValue( oNode, { "ISDEEMEDPOSITIVE" } ) ) == "YES" .OR. nRaw < 0
+      // Dr/Cr follows the sign of the raw amount (negative = Dr), as Tally posts it. IsDeemedPositive
+      // only gives the side the line was keyed on: a debit-side line keyed negative is a credit.
+      lDebit := iif( Abs( nRaw ) > 0.000001, nRaw < 0, Upper( FirstValue( oNode, { "ISDEEMEDPOSITIVE" } ) ) == "YES" .OR. nAmount < 0 )
       nAmount := Abs( iif( Abs( nRaw ) > 0.000001, nRaw, nAmount ) ) * iif( lDebit, -1, 1 )
       cType := CanonicalVoucherType( FirstValue( oNode, { "TXMLVOUCHERTYPENAME", "VOUCHERTYPENAME" } ) )
       cBase := CanonicalVoucherType( hb_HGetDef( hVTypes, Upper( cType ), cType ) )

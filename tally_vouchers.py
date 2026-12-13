@@ -361,7 +361,7 @@ def fetch_xml_cached(url, xml_text, company, table_name, from_date, to_date):
     if os.environ.get("TALLYXML_DISABLE_CACHE") == "1":
         return post_to_tally(url, xml_text)
     cache_root = os.path.join(os.getcwd(), ".tally_cache")
-    key_text = "|".join([clean_text(company), table_name, clean_text(from_date), clean_text(to_date), "xml-v5"])
+    key_text = "|".join([clean_text(company), table_name, clean_text(from_date), clean_text(to_date), "xml-v6"])
     path = os.path.join(cache_root, hashlib.sha1(key_text.encode("utf-8", errors="ignore")).hexdigest() + ".xml")
     if os.path.exists(path):
         with open(path, "r", encoding="utf-8", errors="replace") as handle:
@@ -604,7 +604,12 @@ def parse_flat_voucher_rows(root, ledger_meta, company, from_date, to_date, vtyp
         base_voucher_type = canonical_voucher_type_name(vtype_map.get(voucher_type, voucher_type))
         voucher_category = voucher_category_from_base_type(base_voucher_type)
         base_amount = abs(raw_amount or amount_value)
-        is_debit = direct_child_text(elem, "ISDEEMEDPOSITIVE").upper() == "YES" or raw_amount < 0
+        # Dr/Cr follows the sign of the raw amount (negative = Dr), as Tally posts it. IsDeemedPositive only
+        # gives the side the line was keyed on: a debit-side line keyed with a negative value is a credit.
+        if raw_amount != 0:
+            is_debit = raw_amount < 0
+        else:
+            is_debit = direct_child_text(elem, "ISDEEMEDPOSITIVE").upper() == "YES" or amount_value < 0
         signed_amount = base_amount * (Decimal("-1") if is_debit else Decimal("1"))
 
         debit_amount = base_amount if signed_amount < 0 else Decimal("0.00")

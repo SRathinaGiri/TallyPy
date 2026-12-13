@@ -1024,7 +1024,7 @@ def cache_file_path(company, table_name, from_date, to_date, master_from=None, m
         clean_text(to_date),
         clean_text(master_from),
         clean_text(master_to),
-        "xml-v7",
+        "xml-v8",
     ])
     file_name = hashlib.sha1(key_text.encode("utf-8", errors="ignore")).hexdigest() + ".xml"
     return os.path.join(cache_root, file_name)
@@ -1732,7 +1732,12 @@ def parse_flat_vouchers(root, ledger_meta, company, from_date, to_date, vtype_ma
             is_optional = "No"
 
         base_amount = abs(raw_amount or amount_value)
-        is_debit = direct_child_text(elem, "ISDEEMEDPOSITIVE").upper() == "YES" or raw_amount < 0
+        # Dr/Cr follows the sign of the raw amount (negative = Dr), as Tally posts it. IsDeemedPositive only
+        # gives the side the line was keyed on: a debit-side line keyed with a negative value is a credit.
+        if raw_amount != 0:
+            is_debit = raw_amount < 0
+        else:
+            is_debit = direct_child_text(elem, "ISDEEMEDPOSITIVE").upper() == "YES" or amount_value < 0
         signed_amount = base_amount * (Decimal("-1") if is_debit else Decimal("1"))
         dr_cr = "Dr" if signed_amount < 0 else "Cr"
         debit_amount = base_amount if signed_amount < 0 else Decimal("0.00")
