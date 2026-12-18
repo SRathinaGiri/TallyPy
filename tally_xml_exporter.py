@@ -162,7 +162,10 @@ VOUCHER_COLUMNS = [
     "ToDate",
 ]
 
-ALL_VOUCHER_COLUMNS = VOUCHER_COLUMNS + ["VoucherCategory"]
+# ContraLedger and VoucherMasterID were added in v1.3.0 at the end, so older reports keep their columns.
+CONTRA_COLUMNS = ["ContraLedger", "VoucherMasterID"]
+ALL_VOUCHER_COLUMNS = VOUCHER_COLUMNS + ["VoucherCategory"] + CONTRA_COLUMNS
+VOUCHER_COLUMNS = VOUCHER_COLUMNS + CONTRA_COLUMNS
 
 LEDGER_COLUMNS = [
     "MasterID",
@@ -1238,7 +1241,7 @@ def cache_file_path(company, table_name, from_date, to_date, master_from=None, m
         clean_text(to_date),
         clean_text(master_from),
         clean_text(master_to),
-        "xml-v10",
+        "xml-v11",
     ])
     file_name = hashlib.sha1(key_text.encode("utf-8", errors="ignore")).hexdigest() + ".xml"
     return os.path.join(cache_root, file_name)
@@ -1595,7 +1598,7 @@ VOUCHER_ROWS_TDL = (
     "<REPORT NAME='TXMLVoucherRowsReport'><FORMS>TXMLVoucherRowsReport</FORMS></REPORT><FORM NAME='TXMLVoucherRowsReport'>"
     "<PARTS>TXMLVoucherRowsReport</PARTS><XMLTAG>DATA</XMLTAG></FORM><PART NAME='TXMLVoucherRowsReport'><LINES>TXMLVoucherRowsReport</LINES>"
     "<REPEAT>TXMLVoucherRowsReport : TXMLFlatVoucherRows</REPEAT><SCROLLED>Vertical</SCROLLED></PART><LINE NAME='TXMLVoucherRowsReport'>"
-    "<FIELDS>TXMLF0,TXMLF1,TXMLF2,TXMLF3,TXMLF4,TXMLF5,TXMLF6,TXMLF7,TXMLF8,TXMLF9,TXMLF10,TXMLF11,TXMLF12,TXMLF13,TXMLF14</FIELDS><XMLTAG>ROW</XMLTAG>"
+    "<FIELDS>TXMLF0,TXMLF1,TXMLF2,TXMLF3,TXMLF4,TXMLF5,TXMLF6,TXMLF7,TXMLF8,TXMLF9,TXMLF10,TXMLF11,TXMLF12,TXMLF13,TXMLF14,TXMLF15</FIELDS><XMLTAG>ROW</XMLTAG>"
     "</LINE><FIELD NAME='TXMLF0'><SET>$LedgerName</SET><XMLTAG>LEDGERNAME</XMLTAG></FIELD><FIELD NAME='TXMLF1'><SET>if $$IsEmpty:$Amount then &quot;&quot; "
     "else if ($$IsDebit:$Amount AND NOT (NOT "
     "$$IsEqual:($$String:$Amount:&quot;NoComma&quot;):($$StringFindAndReplace:($$String:$Amount:&quot;NoComma&quot;):&quot;(-)&quot;:&quot;&quot;))) OR "
@@ -1613,11 +1616,11 @@ VOUCHER_ROWS_TDL = (
     "<XMLTAG>TXMLDEBITAMOUNT</XMLTAG></FIELD><FIELD NAME='TXMLF11'>"
     "<SET>$$StringFindAndReplace:($$String:$TXMLCreditAmount:&quot;NoComma&quot;):&quot;(-)&quot;:&quot;-&quot;</SET><XMLTAG>TXMLCREDITAMOUNT</XMLTAG>"
     "</FIELD><FIELD NAME='TXMLF12'><SET>$TXMLDrCr</SET><XMLTAG>TXMLDRCR</XMLTAG></FIELD><FIELD NAME='TXMLF13'><SET>$TXMLStatusOptional</SET>"
-    "<XMLTAG>TXMLSTATUSOPTIONAL</XMLTAG></FIELD><FIELD NAME='TXMLF14'><SET>$TXMLCompanyName</SET><XMLTAG>TXMLCOMPANYNAME</XMLTAG></FIELD><COLLECTION "
+    "<XMLTAG>TXMLSTATUSOPTIONAL</XMLTAG></FIELD><FIELD NAME='TXMLF14'><SET>$TXMLCompanyName</SET><XMLTAG>TXMLCOMPANYNAME</XMLTAG></FIELD><FIELD NAME='TXMLF15'><SET>$TXMLVoucherKey</SET><XMLTAG>TXMLVOUCHERKEY</XMLTAG></FIELD><COLLECTION "
     "NAME='TXMLBaseVouchers'><TYPE>Voucher</TYPE><FETCH>Date, VoucherTypeName, VoucherNumber, Narration, PartyLedgerName, PartyGSTIN, IsOptional</FETCH>"
     "<FILTER>TXMLInPeriod</FILTER></COLLECTION><COLLECTION NAME='TXMLFlatVoucherRows'><SOURCECOLLECTION>TXMLBaseVouchers</SOURCECOLLECTION><WALK>All "
     "Ledger Entries</WALK><FETCH>LedgerName, Amount, IsDeemedPositive, TXMLDate, TXMLVoucherTypeName, TXMLVoucherNumber, TXMLPartyLedgerName, "
-    "TXMLPartyGSTIN, TXMLVoucherNarration, TXMLSignedAmount, TXMLDebitAmount, TXMLCreditAmount, TXMLDrCr, TXMLStatusOptional, TXMLCompanyName</FETCH>"
+    "TXMLPartyGSTIN, TXMLVoucherNarration, TXMLSignedAmount, TXMLDebitAmount, TXMLCreditAmount, TXMLDrCr, TXMLStatusOptional, TXMLCompanyName, TXMLVoucherKey</FETCH><COMPUTE>TXMLVoucherKey:$..MasterID</COMPUTE>"
     "<COMPUTE>TXMLDate:$..Date</COMPUTE><COMPUTE>TXMLVoucherTypeName:$..VoucherTypeName</COMPUTE><COMPUTE>TXMLVoucherNumber:$..VoucherNumber</COMPUTE>"
     "<COMPUTE>TXMLPartyLedgerName:If NOT $$IsEmpty:$..PartyLedgerName Then $..PartyLedgerName Else &quot;N/A&quot;</COMPUTE>"
     "<COMPUTE>TXMLPartyGSTIN:$..PartyGSTIN</COMPUTE><COMPUTE>TXMLVoucherNarration:$..Narration</COMPUTE><COMPUTE>TXMLSignedAmount:If ($IsDeemedPositive OR "
@@ -1935,6 +1938,56 @@ def fill_ledger_lookups(root, lookup):
     return root
 
 
+# --- ContraLedger ----------------------------------------------------------------------
+# The other side of each voucher line, worked out per voucher. Lines are grouped by the
+# voucher's MasterID (VoucherMasterID), never by voucher number, which can repeat or be blank.
+# Ledgers on each side are totalled by name.
+#   one ledger on each side    -> each line shows the other ledger's name
+#   one debit, several credits -> the debit line lists "A 2,50,000.00; B 2,50,000.00",
+#                                 each credit line shows the debit ledger (and the mirror case)
+#   several on both sides      -> every line shows the whole entry: "Dr X ...; Cr P ..."
+# A voucher with lines on one side only gets no contra.
+def indian_amount(value):
+    text = f"{abs(Decimal(str(value))).quantize(Decimal('0.01'))}"
+    whole, fraction = text.split(".")
+    if len(whole) > 3:
+        head, groups = whole[:-3], []
+        while len(head) > 2:
+            groups.insert(0, head[-2:])
+            head = head[:-2]
+        whole = ",".join([head] + groups + [whole[-3:]])
+    return f"{whole}.{fraction}"
+
+
+def set_contra_ledgers(rows):
+    groups = {}
+    for row in rows:
+        row["ContraLedger"] = ""
+        if row.get("VoucherMasterID"):
+            groups.setdefault(row["VoucherMasterID"], []).append(row)
+    for lines in groups.values():
+        debits, credits = {}, {}
+        for row in lines:
+            side = debits if row["Amount"] < 0 else credits
+            side[row["LedgerName"]] = side.get(row["LedgerName"], Decimal("0")) + abs(Decimal(str(row["Amount"])))
+        if not debits or not credits:
+            continue
+
+        def side_text(side, prefix):
+            return "; ".join(f"{prefix}{name} {indian_amount(amount)}" for name, amount in side.items())
+
+        if len(debits) > 1 and len(credits) > 1:
+            whole_entry = side_text(debits, "Dr ") + "; " + side_text(credits, "Cr ")
+            for row in lines:
+                row["ContraLedger"] = whole_entry
+            continue
+        for row in lines:
+            other = credits if row["Amount"] < 0 else debits
+            row["ContraLedger"] = next(iter(other)) if len(other) == 1 else side_text(other, "")
+    return rows
+# --- end of ContraLedger ---------------------------------------------------------------
+
+
 def parse_flat_vouchers(root, ledger_meta, company, from_date, to_date, vtype_map=None, diagnostics=None):
     rows = []
     formatted_from_date = format_tally_date(from_date)
@@ -2007,10 +2060,11 @@ def parse_flat_vouchers(root, ledger_meta, company, from_date, to_date, vtype_ma
             "FromDate": formatted_from_date,
             "ToDate": formatted_to_date,
             "VoucherCategory": voucher_category,
+            "VoucherMasterID": direct_child_text(elem, "TXMLVOUCHERKEY"),
         })
         record_voucher_diagnostic(diagnostics, header_key, voucher_type, voucher_category, 1, "")
 
-    return rows
+    return set_contra_ledgers(rows)
 
 
 def parse_stock_items(root):

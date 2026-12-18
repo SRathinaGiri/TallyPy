@@ -178,6 +178,8 @@ STATIC FUNCTION LoadAll( cHost, cPort, cCompany, cFrom, cTo, bLog, bCancel, cChu
          AAdd( aAll, aRow )
          IF aRow[ 24 ] == "Accounting"
             AAdd( aVouchers, ASizeCopy( aRow, 23 ) )
+            AAdd( ATail( aVouchers ), aRow[ 25 ] )
+            AAdd( ATail( aVouchers ), aRow[ 26 ] )
          ENDIF
       NEXT
    NEXT
@@ -469,9 +471,85 @@ STATIC FUNCTION ParseVoucherRows( oDoc, hVTypes, hLedgerMap, cCompany, cFrom, cT
          FirstValue( oNode, { "TXMLPARTYGSTIN", "PARTYGSTIN" } ), ;
          LedgerValue( hLed, "gstin" ), ;
          FirstValue( oNode, { "TXMLVOUCHERNARRATION", "NARRATION", "VOUCHERNARRATION" } ), cOptional, ;
-         cCompany, FormatTallyDate( cFrom ), FormatTallyDate( cTo ), cCategory } )
+         cCompany, FormatTallyDate( cFrom ), FormatTallyDate( cTo ), cCategory, "", ;
+         FirstValue( oNode, { "TXMLVOUCHERKEY" } ) } )
    NEXT
+   SetContraLedgers( aRows )
 RETURN aRows
+
+/*
+ * ContraLedger (row element 25): the other side of each line, worked out per voucher.
+ * Lines are grouped by the voucher's MasterID (element 26), never by voucher number, which
+ * can repeat or be blank. Ledgers on each side are totalled by name.
+ *   one ledger on each side    -> each line shows the other ledger's name
+ *   one debit, several credits -> the debit line lists "A 2,50,000.00; B 2,50,000.00",
+ *                                 each credit line shows the debit ledger (and the mirror case)
+ *   several on both sides      -> every line shows the whole entry: "Dr X ...; Cr P ..."
+ * A voucher with lines on one side only gets no contra.
+ */
+STATIC PROCEDURE SetContraLedgers( aRows )
+   LOCAL hGroups := {=>}, aIdx, n, cKey
+   FOR n := 1 TO Len( aRows )
+      cKey := aRows[ n ][ 26 ]
+      IF Empty( cKey ); LOOP; ENDIF
+      IF ! hb_HHasKey( hGroups, cKey ); hGroups[ cKey ] := {}; ENDIF
+      AAdd( hGroups[ cKey ], n )
+   NEXT
+   FOR EACH aIdx IN hGroups
+      ContraForVoucher( aRows, aIdx )
+   NEXT
+RETURN
+
+STATIC PROCEDURE ContraForVoucher( aRows, aIdx )
+   LOCAL aDr := {}, aCr := {}, n, nAmt, cAll
+   FOR EACH n IN aIdx
+      nAmt := Val( aRows[ n ][ 7 ] )
+      ContraSideAdd( iif( nAmt < 0, aDr, aCr ), aRows[ n ][ 5 ], Abs( nAmt ) )
+   NEXT
+   IF Empty( aDr ) .OR. Empty( aCr ); RETURN; ENDIF
+   IF Len( aDr ) > 1 .AND. Len( aCr ) > 1
+      cAll := ContraSideText( aDr, "Dr " ) + "; " + ContraSideText( aCr, "Cr " )
+      FOR EACH n IN aIdx; aRows[ n ][ 25 ] := cAll; NEXT
+      RETURN
+   ENDIF
+   FOR EACH n IN aIdx
+      IF Val( aRows[ n ][ 7 ] ) < 0
+         aRows[ n ][ 25 ] := iif( Len( aCr ) == 1, aCr[ 1 ][ 1 ], ContraSideText( aCr, "" ) )
+      ELSE
+         aRows[ n ][ 25 ] := iif( Len( aDr ) == 1, aDr[ 1 ][ 1 ], ContraSideText( aDr, "" ) )
+      ENDIF
+   NEXT
+RETURN
+
+STATIC PROCEDURE ContraSideAdd( aSide, cName, nAmount )
+   LOCAL nAt := AScan( aSide, {| x | x[ 1 ] == cName } )
+   IF nAt == 0
+      AAdd( aSide, { cName, nAmount } )
+   ELSE
+      aSide[ nAt ][ 2 ] += nAmount
+   ENDIF
+RETURN
+
+STATIC FUNCTION ContraSideText( aSide, cPrefix )
+   LOCAL cText := "", aItem
+   FOR EACH aItem IN aSide
+      cText += iif( Empty( cText ), "", "; " ) + cPrefix + aItem[ 1 ] + " " + IndianAmount( aItem[ 2 ] )
+   NEXT
+RETURN cText
+
+/* 250000 -> "2,50,000.00" (Indian digit grouping). */
+STATIC FUNCTION IndianAmount( nValue )
+   LOCAL cText := LTrim( Str( Abs( nValue ), 20, 2 ) ), cWhole, cHead, cGroups := ""
+   cWhole := Left( cText, Len( cText ) - 3 )
+   IF Len( cWhole ) > 3
+      cHead := Left( cWhole, Len( cWhole ) - 3 )
+      DO WHILE Len( cHead ) > 2
+         cGroups := "," + Right( cHead, 2 ) + cGroups
+         cHead := Left( cHead, Len( cHead ) - 2 )
+      ENDDO
+      cWhole := cHead + cGroups + "," + Right( cWhole, 3 )
+   ENDIF
+RETURN cWhole + Right( cText, 3 )
 
 /*
  * Ledger values the voucher rows need, keyed by the ledger name exactly as stored
@@ -578,7 +656,7 @@ RETURN EnvelopeData( "TXMLVoucherRowsReport", StaticVars( cCompany, cSvFrom, cSv
       "<REPORT NAME='TXMLVoucherRowsReport'><FORMS>TXMLVoucherRowsReport</FORMS></REPORT><FORM NAME='TXMLVoucherRowsReport'>" + ;
       "<PARTS>TXMLPeriod,TXMLVoucherRowsReport</PARTS><XMLTAG>DATA</XMLTAG></FORM><PART NAME='TXMLVoucherRowsReport'><LINES>TXMLVoucherRowsReport</LINES>" + ;
       "<REPEAT>TXMLVoucherRowsReport : TXMLFlatVoucherRows</REPEAT><SCROLLED>Vertical</SCROLLED></PART><LINE NAME='TXMLVoucherRowsReport'>" + ;
-      "<FIELDS>TXMLF0,TXMLF1,TXMLF2,TXMLF3,TXMLF4,TXMLF5,TXMLF6,TXMLF7,TXMLF8,TXMLF9,TXMLF10,TXMLF11,TXMLF12,TXMLF13,TXMLF14</FIELDS><XMLTAG>ROW</XMLTAG>" + ;
+      "<FIELDS>TXMLF0,TXMLF1,TXMLF2,TXMLF3,TXMLF4,TXMLF5,TXMLF6,TXMLF7,TXMLF8,TXMLF9,TXMLF10,TXMLF11,TXMLF12,TXMLF13,TXMLF14,TXMLF15</FIELDS><XMLTAG>ROW</XMLTAG>" + ;
       "</LINE><FIELD NAME='TXMLF0'><SET>$LedgerName</SET><XMLTAG>LEDGERNAME</XMLTAG></FIELD><FIELD NAME='TXMLF1'><SET>if $$IsEmpty:$Amount then &quot;&quot; " + ;
       "else if ($$IsDebit:$Amount AND NOT (NOT " + ;
       "$$IsEqual:($$String:$Amount:&quot;NoComma&quot;):($$StringFindAndReplace:($$String:$Amount:&quot;NoComma&quot;):&quot;(-)&quot;:&quot;&quot;))) OR " + ;
@@ -596,12 +674,13 @@ RETURN EnvelopeData( "TXMLVoucherRowsReport", StaticVars( cCompany, cSvFrom, cSv
       "<XMLTAG>TXMLDEBITAMOUNT</XMLTAG></FIELD><FIELD NAME='TXMLF11'>" + ;
       "<SET>$$StringFindAndReplace:($$String:$TXMLCreditAmount:&quot;NoComma&quot;):&quot;(-)&quot;:&quot;-&quot;</SET><XMLTAG>TXMLCREDITAMOUNT</XMLTAG>" + ;
       "</FIELD><FIELD NAME='TXMLF12'><SET>$TXMLDrCr</SET><XMLTAG>TXMLDRCR</XMLTAG></FIELD><FIELD NAME='TXMLF13'><SET>$TXMLStatusOptional</SET>" + ;
-      "<XMLTAG>TXMLSTATUSOPTIONAL</XMLTAG></FIELD><FIELD NAME='TXMLF14'><SET>$TXMLCompanyName</SET><XMLTAG>TXMLCOMPANYNAME</XMLTAG></FIELD><COLLECTION " + ;
+      "<XMLTAG>TXMLSTATUSOPTIONAL</XMLTAG></FIELD><FIELD NAME='TXMLF14'><SET>$TXMLCompanyName</SET><XMLTAG>TXMLCOMPANYNAME</XMLTAG></FIELD>" + ;
+      "<FIELD NAME='TXMLF15'><SET>$TXMLVoucherKey</SET><XMLTAG>TXMLVOUCHERKEY</XMLTAG></FIELD><COLLECTION " + ;
       "NAME='TXMLBaseVouchers'><TYPE>Voucher</TYPE><FETCH>Date, VoucherTypeName, VoucherNumber, Narration, PartyLedgerName, PartyGSTIN, IsOptional</FETCH>" + ;
       "<FILTER>TXMLInPeriod</FILTER></COLLECTION><COLLECTION NAME='TXMLFlatVoucherRows'><SOURCECOLLECTION>TXMLBaseVouchers</SOURCECOLLECTION><WALK>All " + ;
       "Ledger Entries</WALK><FETCH>LedgerName, Amount, IsDeemedPositive, TXMLDate, TXMLVoucherTypeName, TXMLVoucherNumber, TXMLPartyLedgerName, " + ;
-      "TXMLPartyGSTIN, TXMLVoucherNarration, TXMLSignedAmount, TXMLDebitAmount, TXMLCreditAmount, TXMLDrCr, TXMLStatusOptional, TXMLCompanyName</FETCH>" + ;
-      "<COMPUTE>TXMLDate:$..Date</COMPUTE><COMPUTE>TXMLVoucherTypeName:$..VoucherTypeName</COMPUTE><COMPUTE>TXMLVoucherNumber:$..VoucherNumber</COMPUTE>" + ;
+      "TXMLPartyGSTIN, TXMLVoucherNarration, TXMLSignedAmount, TXMLDebitAmount, TXMLCreditAmount, TXMLDrCr, TXMLStatusOptional, TXMLCompanyName, TXMLVoucherKey</FETCH>" + ;
+      "<COMPUTE>TXMLVoucherKey:$..MasterID</COMPUTE><COMPUTE>TXMLDate:$..Date</COMPUTE><COMPUTE>TXMLVoucherTypeName:$..VoucherTypeName</COMPUTE><COMPUTE>TXMLVoucherNumber:$..VoucherNumber</COMPUTE>" + ;
       "<COMPUTE>TXMLPartyLedgerName:If NOT $$IsEmpty:$..PartyLedgerName Then $..PartyLedgerName Else &quot;N/A&quot;</COMPUTE>" + ;
       "<COMPUTE>TXMLPartyGSTIN:$..PartyGSTIN</COMPUTE><COMPUTE>TXMLVoucherNarration:$..Narration</COMPUTE><COMPUTE>TXMLSignedAmount:If ($IsDeemedPositive OR " + ;
       "$Amount &lt; 0) Then $$Abs:$Amount * -1 Else $$Abs:$Amount</COMPUTE><COMPUTE>TXMLDebitAmount:If ($IsDeemedPositive OR $Amount &lt; 0) Then " + ;
@@ -1226,10 +1305,14 @@ STATIC FUNCTION CsvEscape( cValue )
 RETURN cValue
 
 STATIC FUNCTION VoucherColumns()
+   LOCAL a := VoucherBaseColumns(); AAdd( a, "ContraLedger" ); AAdd( a, "VoucherMasterID" )
+RETURN a
+
+STATIC FUNCTION VoucherBaseColumns()
 RETURN { "Date", "VoucherTypeName", "BaseVoucherType", "VoucherNumber", "LedgerName", "MasterID", "Amount", "DrCr", "DebitAmount", "CreditAmount", "ParentLedger", "PrimaryGroup", "Nature", "NatureOfGroup", "PAN", "PartyLedgerName", "PartyGSTIN", "LedgerGSTIN", "VoucherNarration", "IsOptional", "CompanyName", "FromDate", "ToDate" }
 
 STATIC FUNCTION AllVoucherColumns()
-   LOCAL a := VoucherColumns(); AAdd( a, "VoucherCategory" )
+   LOCAL a := VoucherBaseColumns(); AAdd( a, "VoucherCategory" ); AAdd( a, "ContraLedger" ); AAdd( a, "VoucherMasterID" )
 RETURN a
 
 STATIC FUNCTION LedgerColumns()

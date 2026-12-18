@@ -1,7 +1,7 @@
 #include "hmg.ch"
 
 #define APP_TITLE "Tally HMG Exporter"
-#define APP_VERSION "1.2.0"
+#define APP_VERSION "1.3.0"
 #define PROJECT_URL "https://github.com/SRathinaGiri/TallyPy/tree/main/HMG"
 STATIC s_hBundle := {=>}
 STATIC s_lBusy := .F.
@@ -121,16 +121,16 @@ FUNCTION Main()
 
          PAGE "Vouchers"
             @ 35, 10 GRID GridVouchers WIDTH 1190 HEIGHT 340 ;
-               HEADERS { "Date", "Type", "Base type", "Number", "Ledger", "MasterID", "Amount", "Dr/Cr", "Debit", "Credit", "Parent", "Primary group", "Nature", "Group nature", "PAN", "Party", "Party GSTIN", "Ledger GSTIN", "Narration", "Optional", "Company", "From", "To" } ;
-               WIDTHS { 85, 110, 110, 90, 170, 75, 95, 55, 95, 95, 130, 130, 80, 95, 90, 150, 110, 110, 220, 65, 180, 85, 85 } ;
+               HEADERS { "Date", "Type", "Base type", "Number", "Ledger", "MasterID", "Amount", "Dr/Cr", "Debit", "Credit", "Parent", "Primary group", "Nature", "Group nature", "PAN", "Party", "Party GSTIN", "Ledger GSTIN", "Narration", "Optional", "Company", "From", "To", "Contra", "Voucher ID" } ;
+               WIDTHS { 85, 110, 110, 90, 170, 75, 95, 55, 95, 95, 130, 130, 80, 95, 90, 150, 110, 110, 220, 65, 180, 85, 85, 260, 80 } ;
                JUSTIFY { GRID_JTFY_LEFT, GRID_JTFY_LEFT, GRID_JTFY_LEFT, GRID_JTFY_LEFT, GRID_JTFY_LEFT, GRID_JTFY_LEFT, GRID_JTFY_RIGHT, GRID_JTFY_LEFT, GRID_JTFY_RIGHT, GRID_JTFY_RIGHT } ;
                VIRTUAL ITEMCOUNT 0 ON QUERYDATA QueryVouchers()
          END PAGE
 
          PAGE "All vouchers"
             @ 35, 10 GRID GridAllVouchers WIDTH 1190 HEIGHT 340 ;
-               HEADERS { "Date", "Type", "Base type", "Number", "Ledger", "MasterID", "Amount", "Dr/Cr", "Debit", "Credit", "Parent", "Primary group", "Nature", "Group nature", "PAN", "Party", "Party GSTIN", "Ledger GSTIN", "Narration", "Optional", "Company", "From", "To", "Category" } ;
-               WIDTHS { 85, 110, 110, 90, 170, 75, 95, 55, 95, 95, 130, 130, 80, 95, 90, 150, 110, 110, 220, 65, 180, 85, 85, 90 } ;
+               HEADERS { "Date", "Type", "Base type", "Number", "Ledger", "MasterID", "Amount", "Dr/Cr", "Debit", "Credit", "Parent", "Primary group", "Nature", "Group nature", "PAN", "Party", "Party GSTIN", "Ledger GSTIN", "Narration", "Optional", "Company", "From", "To", "Category", "Contra", "Voucher ID" } ;
+               WIDTHS { 85, 110, 110, 90, 170, 75, 95, 55, 95, 95, 130, 130, 80, 95, 90, 150, 110, 110, 220, 65, 180, 85, 85, 90, 260, 80 } ;
                JUSTIFY { GRID_JTFY_LEFT, GRID_JTFY_LEFT, GRID_JTFY_LEFT, GRID_JTFY_LEFT, GRID_JTFY_LEFT, GRID_JTFY_LEFT, GRID_JTFY_RIGHT, GRID_JTFY_LEFT, GRID_JTFY_RIGHT, GRID_JTFY_RIGHT } ;
                VIRTUAL ITEMCOUNT 0 ON QUERYDATA QueryAllVouchers()
          END PAGE
