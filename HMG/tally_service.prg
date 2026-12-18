@@ -5,6 +5,9 @@
 
 #include "hmg.ch"
 
+// Set by TallyLoadAll for the length of a load; read by PostToTally.
+STATIC s_bCancel := NIL, s_bStatus := NIL, s_cStage := ""
+
 #define CRLF ( Chr( 13 ) + Chr( 10 ) )
 
 FUNCTION TallyCompanyInfo( cHost, cPort )
@@ -74,10 +77,31 @@ FUNCTION TallyCompanyInfo( cHost, cPort )
    ENDIF
 RETURN hResult
 
-FUNCTION TallyLoadAll( cHost, cPort, cCompany, cFrom, cTo, bLog, bCancel )
+/*
+ * cChunkMode: "Month", "Week", "Day" or "Vouchers" (default); nChunkSize: vouchers per chunk
+ * in "Vouchers" mode (default 5000). bStatus( cStage, nSeconds ) is called about once a
+ * second while a request is waiting for Tally.
+ */
+FUNCTION TallyLoadAll( cHost, cPort, cCompany, cFrom, cTo, bLog, bCancel, cChunkMode, nChunkSize, bStatus )
+   LOCAL hResult
+   s_bCancel := bCancel
+   s_bStatus := bStatus
+   s_cStage := ""
+   BEGIN SEQUENCE
+      hResult := LoadAll( cHost, cPort, cCompany, cFrom, cTo, bLog, bCancel, ;
+         hb_defaultValue( cChunkMode, "Vouchers" ), hb_defaultValue( nChunkSize, 5000 ) )
+   ALWAYS
+      s_bCancel := NIL
+      s_bStatus := NIL
+      s_cStage := ""
+   END SEQUENCE
+RETURN hResult
+
+STATIC FUNCTION LoadAll( cHost, cPort, cCompany, cFrom, cTo, bLog, bCancel, cChunkMode, nChunkSize )
    LOCAL hResult := {=>}, hInfo, hMeta, hPost, oDoc
    LOCAL aLedgers, aStock, aAll := {}, aVouchers := {}, aInventory := {}
    LOCAL aChunks, aRows, aInvRows, aRow, aChunk, nMerge, hLedgerMap
+   LOCAL hDays, aInvChunks, nChunk
 
    hResult[ "ok" ] := .F.
    hResult[ "error" ] := ""
@@ -115,23 +139,34 @@ FUNCTION TallyLoadAll( cHost, cPort, cCompany, cFrom, cTo, bLog, bCancel )
    IF Cancelled( bCancel ); RETURN CancelResult(); ENDIF
 
    EvalLog( bLog, "Fetching ledgers." )
-   hPost := PostToTally( cHost, cPort, BuildLedgerRequest( cCompany ), 120000 )
-   IF ! hPost[ "ok" ]; hResult[ "error" ] := hPost[ "error" ]; RETURN hResult; ENDIF
-   oDoc := ParseTallyXml( hPost[ "text" ], @hResult )
-   IF oDoc == NIL; RETURN hResult; ENDIF
+   oDoc := FetchExactPeriod( cHost, cPort, {| cSf, cSt | BuildLedgerRequest( cCompany, cSf, cSt ) }, cFrom, cTo, @hResult, bLog )
+   IF oDoc == NIL; RETURN iif( Cancelled( bCancel ), CancelResult(), hResult ); ENDIF
    aLedgers := ParseLedgers( oDoc, hMeta[ "groups" ], cCompany, cFrom, cTo )
    hLedgerMap := LedgerLookupMap( oDoc )
    EvalLog( bLog, "Ledgers parsed: " + LTrim( Str( Len( aLedgers ) ) ) + "." )
 
-   aChunks := PeriodChunks( cFrom, cTo )
-   EvalLog( bLog, "Fetching voucher rows in " + LTrim( Str( Len( aChunks ) ) ) + " monthly chunk(s)." )
+   IF Cancelled( bCancel ); RETURN CancelResult(); ENDIF
+   hDays := ProbeDayCounts( cHost, cPort, cCompany, cFrom, cTo, bLog, bCancel )
+   IF Cancelled( bCancel ); RETURN CancelResult(); ENDIF
+   IF hDays == NIL
+      EvalLog( bLog, "Could not count vouchers per day; using monthly chunks." )
+      aChunks := PeriodChunks( cFrom, cTo )
+      AEval( aChunks, {| a | AAdd( a, -1 ) } )
+      aInvChunks := aChunks
+   ELSE
+      aChunks := PlanChunks( hDays, 1, cFrom, cTo, cChunkMode, nChunkSize )
+      aInvChunks := PlanChunks( hDays, 2, cFrom, cTo, cChunkMode, nChunkSize )
+   ENDIF
+   EvalLog( bLog, "Fetching voucher rows in " + LTrim( Str( Len( aChunks ) ) ) + " chunk(s) (" + ChunkModeText( cChunkMode, nChunkSize ) + ")." )
+   nChunk := 0
    FOR EACH aChunk IN aChunks
       IF Cancelled( bCancel ); RETURN CancelResult(); ENDIF
-      EvalLog( bLog, "Vouchers: " + FormatTallyDate( aChunk[ 1 ] ) + " to " + FormatTallyDate( aChunk[ 2 ] ) + "." )
-      hPost := PostToTally( cHost, cPort, BuildVoucherRequest( cCompany, aChunk[ 1 ], aChunk[ 2 ] ), 180000 )
-      IF ! hPost[ "ok" ]; hResult[ "error" ] := hPost[ "error" ]; RETURN hResult; ENDIF
-      oDoc := ParseTallyXml( hPost[ "text" ], @hResult )
-      IF oDoc == NIL; RETURN hResult; ENDIF
+      nChunk++
+      s_cStage := "Vouchers " + LTrim( Str( nChunk ) ) + " of " + LTrim( Str( Len( aChunks ) ) )
+      EvalLog( bLog, s_cStage + ": " + FormatTallyDate( aChunk[ 1 ] ) + " to " + FormatTallyDate( aChunk[ 2 ] ) + ChunkCountText( aChunk[ 3 ] ) + "." )
+      oDoc := FetchPeriod( cHost, cPort, {| cSf, cSt | BuildVoucherRequest( cCompany, aChunk[ 1 ], aChunk[ 2 ], cSf, cSt ) }, ;
+         aChunk[ 1 ], aChunk[ 2 ], @hResult, bLog )
+      IF oDoc == NIL; RETURN iif( Cancelled( bCancel ), CancelResult(), hResult ); ENDIF
       aRows := ParseVoucherRows( oDoc, hMeta[ "vtypes" ], hLedgerMap, cCompany, cFrom, cTo )
       nMerge := 0
       FOR EACH aRow IN aRows
@@ -150,20 +185,24 @@ FUNCTION TallyLoadAll( cHost, cPort, cCompany, cFrom, cTo, bLog, bCancel )
 
    IF Cancelled( bCancel ); RETURN CancelResult(); ENDIF
    EvalLog( bLog, "Fetching stock items." )
-   hPost := PostToTally( cHost, cPort, BuildStockRequest( cCompany, cFrom, cTo ), 120000 )
-   IF ! hPost[ "ok" ]; hResult[ "error" ] := hPost[ "error" ]; RETURN hResult; ENDIF
-   oDoc := ParseTallyXml( hPost[ "text" ], @hResult )
-   IF oDoc == NIL; RETURN hResult; ENDIF
+   oDoc := FetchExactPeriod( cHost, cPort, {| cSf, cSt | BuildStockRequest( cCompany, cSf, cSt ) }, cFrom, cTo, @hResult, bLog )
+   IF oDoc == NIL; RETURN iif( Cancelled( bCancel ), CancelResult(), hResult ); ENDIF
    aStock := ParseStockItems( oDoc, cCompany, cFrom, cTo )
 
-   EvalLog( bLog, "Fetching stock-voucher rows." )
-   FOR EACH aChunk IN aChunks
+   IF Empty( aInvChunks )
+      EvalLog( bLog, "No vouchers with stock lines in this period; stock-voucher rows skipped." )
+   ELSE
+      EvalLog( bLog, "Fetching stock-voucher rows in " + LTrim( Str( Len( aInvChunks ) ) ) + " chunk(s)." )
+   ENDIF
+   nChunk := 0
+   FOR EACH aChunk IN aInvChunks
       IF Cancelled( bCancel ); RETURN CancelResult(); ENDIF
-      EvalLog( bLog, "Stock vouchers: " + FormatTallyDate( aChunk[ 1 ] ) + " to " + FormatTallyDate( aChunk[ 2 ] ) + "." )
-      hPost := PostToTally( cHost, cPort, BuildInventoryRequest( cCompany, aChunk[ 1 ], aChunk[ 2 ] ), 180000 )
-      IF ! hPost[ "ok" ]; hResult[ "error" ] := hPost[ "error" ]; RETURN hResult; ENDIF
-      oDoc := ParseTallyXml( hPost[ "text" ], @hResult )
-      IF oDoc == NIL; RETURN hResult; ENDIF
+      nChunk++
+      s_cStage := "Stock vouchers " + LTrim( Str( nChunk ) ) + " of " + LTrim( Str( Len( aInvChunks ) ) )
+      EvalLog( bLog, s_cStage + ": " + FormatTallyDate( aChunk[ 1 ] ) + " to " + FormatTallyDate( aChunk[ 2 ] ) + ChunkCountText( aChunk[ 3 ] ) + "." )
+      oDoc := FetchPeriod( cHost, cPort, {| cSf, cSt | BuildInventoryRequest( cCompany, aChunk[ 1 ], aChunk[ 2 ], cSf, cSt ) }, ;
+         aChunk[ 1 ], aChunk[ 2 ], @hResult, bLog )
+      IF oDoc == NIL; RETURN iif( Cancelled( bCancel ), CancelResult(), hResult ); ENDIF
       aInvRows := ParseInventoryRows( oDoc, cCompany, cFrom, cTo )
       nMerge := 0
       FOR EACH aRow IN aInvRows
@@ -223,14 +262,40 @@ FUNCTION TallyExportCsv( hBundle, cFolder, lOverwrite )
    hResult[ "ok" ] := .T.
 RETURN hResult
 
+/*
+ * Sends one request to Tally on a background thread (TallyHttpStart in tally_http.c) and
+ * keeps the window responsive while Tally works: messages are processed every 50 ms, the
+ * status callback shows the seconds waited, and Cancel aborts the request at once.
+ * s_bCancel / s_bStatus are set by TallyLoadAll for the length of a load.
+ */
 STATIC FUNCTION PostToTally( cHost, cPort, cXml, nTimeout )
-   LOCAL hResult := {=>}, aHttp, oError
+   LOCAL hResult := {=>}, aHttp, oError, pJob, nStart := hb_MilliSeconds(), nShown := -1, nSec
    hResult[ "ok" ] := .F.
    hResult[ "text" ] := ""
    hResult[ "error" ] := ""
    DO EVENTS
    BEGIN SEQUENCE WITH {|oErr| Break( oErr ) }
-      aHttp := TallyHttpPostUtf8( cHost, Val( cPort ), cXml, nTimeout )
+      pJob := TallyHttpStart( cHost, Val( cPort ), cXml, nTimeout )
+      IF pJob == NIL
+         aHttp := TallyHttpPostUtf8( cHost, Val( cPort ), cXml, nTimeout )
+      ELSE
+         DO WHILE ! TallyHttpDone( pJob )
+            DO EVENTS
+            IF Cancelled( s_bCancel )
+               TallyHttpAbort( pJob )
+               hResult[ "error" ] := "Operation cancelled by user."
+               hResult[ "cancelled" ] := .T.
+               BREAK
+            ENDIF
+            nSec := Int( ( hb_MilliSeconds() - nStart ) / 1000 )
+            IF nSec >= 2 .AND. nSec != nShown .AND. HB_ISBLOCK( s_bStatus )
+               nShown := nSec
+               Eval( s_bStatus, s_cStage, nSec )
+            ENDIF
+            hb_idleSleep( 0.05 )
+         ENDDO
+         aHttp := TallyHttpResult( pJob )
+      ENDIF
       DO EVENTS
       IF aHttp[ 1 ]
          hResult[ "text" ] := aHttp[ 3 ]
@@ -242,7 +307,9 @@ STATIC FUNCTION PostToTally( cHost, cPort, cXml, nTimeout )
             ". Check that Tally is running and its HTTP server is enabled on port " + cPort + "."
       ENDIF
    RECOVER USING oError
-      hResult[ "error" ] := "Tally request failed: " + ErrorText( oError ) + ". Check that Tally is running and its HTTP server is enabled on port " + cPort + "."
+      IF ! hb_HHasKey( hResult, "cancelled" )
+         hResult[ "error" ] := "Tally request failed: " + ErrorText( oError ) + ". Check that Tally is running and its HTTP server is enabled on port " + cPort + "."
+      ENDIF
    END SEQUENCE
    DO EVENTS
 RETURN hResult
@@ -490,12 +557,12 @@ STATIC FUNCTION ParseInventoryRows( oDoc, cCompany, cFrom, cTo )
    NEXT
 RETURN aRows
 
-STATIC FUNCTION BuildLedgerRequest( cCompany )
-RETURN Envelope( "MyLedgers", StaticVars( cCompany, "", "" ), ;
+STATIC FUNCTION BuildLedgerRequest( cCompany, cSvFrom, cSvTo )
+RETURN Envelope( "MyLedgers", StaticVars( cCompany, cSvFrom, cSvTo ), ;
    "<COLLECTION NAME='MyLedgers'><TYPE>Ledger</TYPE>" + ;
    "<FETCH>Name, Parent, PartyGSTIN, MasterID, StartingFrom, CurrencyName, StateName, OpeningBalance, ClosingBalance, IncomeTaxNumber</FETCH>" + ;
    "<COMPUTE>PrimaryGroup:$_PrimaryGroup</COMPUTE><COMPUTE>CurrencySymbol:$UnicodeSymbol:Currency:$CurrencyName</COMPUTE>" + ;
-   "<COMPUTE>CurrencyOriginalSymbol:$OriginalSymbol:Currency:$CurrencyName</COMPUTE></COLLECTION>" )
+   "<COMPUTE>CurrencyOriginalSymbol:$OriginalSymbol:Currency:$CurrencyName</COMPUTE>" + PeriodEchoCompute() + "</COLLECTION>" )
 
 /*
  * Voucher ledger entries: the same WALK collection as before, exported through a
@@ -506,10 +573,10 @@ RETURN Envelope( "MyLedgers", StaticVars( cCompany, "", "" ), ;
  * Tally; they come from the ledger export already fetched (see LedgerLookupMap).
  * The chunk itself is selected by PeriodFilter, see SafeFromDate.
  */
-STATIC FUNCTION BuildVoucherRequest( cCompany, cFrom, cTo )
-RETURN EnvelopeData( "TXMLVoucherRowsReport", StaticVars( cCompany, SafeFromDate( cFrom ), SafeToDate( cTo ) ), ;
+STATIC FUNCTION BuildVoucherRequest( cCompany, cFrom, cTo, cSvFrom, cSvTo )
+RETURN EnvelopeData( "TXMLVoucherRowsReport", StaticVars( cCompany, cSvFrom, cSvTo ), ;
       "<REPORT NAME='TXMLVoucherRowsReport'><FORMS>TXMLVoucherRowsReport</FORMS></REPORT><FORM NAME='TXMLVoucherRowsReport'>" + ;
-      "<PARTS>TXMLVoucherRowsReport</PARTS><XMLTAG>DATA</XMLTAG></FORM><PART NAME='TXMLVoucherRowsReport'><LINES>TXMLVoucherRowsReport</LINES>" + ;
+      "<PARTS>TXMLPeriod,TXMLVoucherRowsReport</PARTS><XMLTAG>DATA</XMLTAG></FORM><PART NAME='TXMLVoucherRowsReport'><LINES>TXMLVoucherRowsReport</LINES>" + ;
       "<REPEAT>TXMLVoucherRowsReport : TXMLFlatVoucherRows</REPEAT><SCROLLED>Vertical</SCROLLED></PART><LINE NAME='TXMLVoucherRowsReport'>" + ;
       "<FIELDS>TXMLF0,TXMLF1,TXMLF2,TXMLF3,TXMLF4,TXMLF5,TXMLF6,TXMLF7,TXMLF8,TXMLF9,TXMLF10,TXMLF11,TXMLF12,TXMLF13,TXMLF14</FIELDS><XMLTAG>ROW</XMLTAG>" + ;
       "</LINE><FIELD NAME='TXMLF0'><SET>$LedgerName</SET><XMLTAG>LEDGERNAME</XMLTAG></FIELD><FIELD NAME='TXMLF1'><SET>if $$IsEmpty:$Amount then &quot;&quot; " + ;
@@ -541,27 +608,27 @@ RETURN EnvelopeData( "TXMLVoucherRowsReport", StaticVars( cCompany, SafeFromDate
       "$$Abs:$Amount Else 0</COMPUTE><COMPUTE>TXMLCreditAmount:If ($IsDeemedPositive OR $Amount &lt; 0) Then 0 Else $$Abs:$Amount</COMPUTE>" + ;
       "<COMPUTE>TXMLDrCr:If ($IsDeemedPositive OR $Amount &lt; 0) Then &quot;Dr&quot; Else &quot;Cr&quot;</COMPUTE><COMPUTE>TXMLStatusOptional:If " + ;
       "$..IsOptional Then &quot;Yes&quot; Else &quot;No&quot;</COMPUTE><COMPUTE>TXMLCompanyName:##SVCurrentCompany</COMPUTE></COLLECTION>" + ;
-      PeriodFilter( cFrom, cTo ) )
+      PeriodFilter( cFrom, cTo ) + PeriodEchoTdl() )
 
 /*
  * The export period is passed explicitly: without it Tally values stock over whatever
  * period an earlier request left behind, so the result depended on what ran before.
  */
-STATIC FUNCTION BuildStockRequest( cCompany, cFrom, cTo )
-RETURN Envelope( "MyStockItems", StaticVars( cCompany, cFrom, cTo ), ;
+STATIC FUNCTION BuildStockRequest( cCompany, cSvFrom, cSvTo )
+RETURN Envelope( "MyStockItems", StaticVars( cCompany, cSvFrom, cSvTo ), ;
    "<COLLECTION NAME='MyStockItems'><TYPE>StockItem</TYPE>" + ;
    "<FETCH>Name, Parent, Category, LedgerName, OpeningBalance, OpeningValue, BasicValue, BasicQty, OpeningRate</FETCH>" + ;
    "<COMPUTE>ClosingBalance:$_ClosingBalance</COMPUTE><COMPUTE>ClosingValue:$_ClosingValue</COMPUTE>" + ;
-   "<COMPUTE>ClosingRate:$_ClosingRate</COMPUTE></COLLECTION>" )
+   "<COMPUTE>ClosingRate:$_ClosingRate</COMPUTE>" + PeriodEchoCompute() + "</COLLECTION>" )
 
 /*
  * Inventory entries: same WALK, exported as a TYPE=Data report. Amounts are signed
  * base-currency values (forex lines included); the rate is the base-currency rate.
  */
-STATIC FUNCTION BuildInventoryRequest( cCompany, cFrom, cTo )
-RETURN EnvelopeData( "TXMLInventoryRowsReport", StaticVars( cCompany, SafeFromDate( cFrom ), SafeToDate( cTo ) ), ;
+STATIC FUNCTION BuildInventoryRequest( cCompany, cFrom, cTo, cSvFrom, cSvTo )
+RETURN EnvelopeData( "TXMLInventoryRowsReport", StaticVars( cCompany, cSvFrom, cSvTo ), ;
       "<REPORT NAME='TXMLInventoryRowsReport'><FORMS>TXMLInventoryRowsReport</FORMS></REPORT><FORM NAME='TXMLInventoryRowsReport'>" + ;
-      "<PARTS>TXMLInventoryRowsReport</PARTS><XMLTAG>DATA</XMLTAG></FORM><PART NAME='TXMLInventoryRowsReport'><LINES>TXMLInventoryRowsReport</LINES>" + ;
+      "<PARTS>TXMLPeriod,TXMLInventoryRowsReport</PARTS><XMLTAG>DATA</XMLTAG></FORM><PART NAME='TXMLInventoryRowsReport'><LINES>TXMLInventoryRowsReport</LINES>" + ;
       "<REPEAT>TXMLInventoryRowsReport : TXMLFlatInventoryRows</REPEAT><SCROLLED>Vertical</SCROLLED></PART><LINE NAME='TXMLInventoryRowsReport'>" + ;
       "<FIELDS>TXMLF0,TXMLF1,TXMLF2,TXMLF3,TXMLF4,TXMLF5,TXMLF6,TXMLF7,TXMLF8,TXMLF9,TXMLF10,TXMLF11,TXMLF12</FIELDS><XMLTAG>ROW</XMLTAG></LINE><FIELD " + ;
       "NAME='TXMLF0'><SET>$StockItemName</SET><XMLTAG>STOCKITEMNAME</XMLTAG></FIELD><FIELD NAME='TXMLF1'><SET>if $$IsEmpty:$BilledQty then &quot;&quot; else " + ;
@@ -594,7 +661,156 @@ RETURN EnvelopeData( "TXMLInventoryRowsReport", StaticVars( cCompany, SafeFromDa
       "<COMPUTE>TXMLCompanyName:##SVCurrentCompany</COMPUTE><COMPUTE>TXMLSignedQty:If $IsDeemedPositive Then $$Abs:$BilledQty Else $$Abs:$BilledQty * " + ;
       "-1</COMPUTE><COMPUTE>TXMLSignedAmount:If $IsDeemedPositive Then $$Abs:$Amount Else $$Abs:$Amount * -1</COMPUTE>" + ;
       "<COMPUTE>TXMLGodownName:$GodownName</COMPUTE><COMPUTE>TXMLBatchName:$BatchName</COMPUTE></COLLECTION>" + ;
-      PeriodFilter( cFrom, cTo ) )
+      PeriodFilter( cFrom, cTo ) + PeriodEchoTdl() )
+
+/*
+ * Sends a chunk request and checks the period Tally actually applied (echoed by
+ * PeriodEchoTdl). Tally ignores a date it will not accept and keeps the period of an
+ * earlier request; in Educational mode that happens to most dates, and even to some 1sts
+ * (1-Apr-2020 in one test company). Rows are selected by PeriodFilter, so any applied
+ * period that covers the chunk gives exact results; if it does not, the request is sent
+ * again with the next earlier start or later end date Tally may accept.
+ * Returns the parsed document, or NIL with hErr[ "error" ] set.
+ */
+STATIC FUNCTION FetchPeriod( cHost, cPort, bBuild, cFrom, cTo, hErr, bLog )
+   LOCAL aFrom := FromCandidates( cFrom ), aTo := ToCandidates( cTo ), nF := 1, nT := 1
+   LOCAL hPost, oDoc, cGotFrom, cGotTo, lFromOk, lToOk
+   DO WHILE .T.
+      hPost := PostToTally( cHost, cPort, Eval( bBuild, aFrom[ nF ], aTo[ nT ] ), 600000 )
+      IF ! hPost[ "ok" ]
+         hErr[ "error" ] := hPost[ "error" ]
+         RETURN NIL
+      ENDIF
+      oDoc := ParseTallyXml( hPost[ "text" ], @hErr )
+      IF oDoc == NIL
+         RETURN NIL
+      ENDIF
+      cGotFrom := XmlDocText( oDoc, "//TXMLPERIOD/TXMLSVFROM" )
+      cGotTo := XmlDocText( oDoc, "//TXMLPERIOD/TXMLSVTO" )
+      IF Len( cGotFrom ) != 8 .OR. Len( cGotTo ) != 8
+         RETURN oDoc   // no echo: nothing to check against
+      ENDIF
+      lFromOk := cGotFrom <= cFrom
+      lToOk := cGotTo >= cTo
+      IF lFromOk .AND. lToOk
+         RETURN oDoc
+      ENDIF
+      EvalLog( bLog, "Tally applied " + FormatTallyDate( cGotFrom ) + " to " + FormatTallyDate( cGotTo ) + ;
+         " for " + FormatTallyDate( cFrom ) + " to " + FormatTallyDate( cTo ) + "; retrying with other dates." )
+      IF ! lFromOk; nF++; ENDIF
+      IF ! lToOk; nT++; ENDIF
+      IF nF > Len( aFrom ) .OR. nT > Len( aTo )
+         hErr[ "error" ] := "Tally did not accept a period covering " + FormatTallyDate( cFrom ) + " to " + ;
+            FormatTallyDate( cTo ) + " (it kept " + FormatTallyDate( cGotFrom ) + " to " + FormatTallyDate( cGotTo ) + ")."
+         RETURN NIL
+      ENDIF
+   ENDDO
+RETURN NIL
+
+/*
+ * Ledger and stock-item balances are computed by Tally for the request period, so it must be
+ * the load period itself. Each object reports the period Tally applied (PeriodEchoCompute).
+ * The exact dates are tried first; a date Tally refuses (Educational mode) is replaced by the
+ * nearest 31st, 1st or 2nd it accepts, and a warning is logged. A licensed Tally takes the
+ * exact dates. Returns the parsed document, or NIL with hErr[ "error" ] set.
+ */
+STATIC FUNCTION FetchExactPeriod( cHost, cPort, bBuild, cFrom, cTo, hErr, bLog )
+   LOCAL aFrom := { cFrom }, aTo := { cTo }, nF := 1, nT := 1, d, hPost, oDoc, cGotFrom, cGotTo, lFromOk, lToOk
+   IF Len( cFrom ) == 8 .AND. Len( cTo ) == 8 .AND. ! Empty( hb_SToD( cFrom ) ) .AND. ! Empty( hb_SToD( cTo ) )
+      d := hb_SToD( cFrom )
+      DO WHILE Len( aFrom ) < 7
+         d--
+         IF Day( d ) == 1 .OR. Day( d ) == 2 .OR. Day( d ) == 31; AAdd( aFrom, DToS( d ) ); ENDIF
+      ENDDO
+      d := hb_SToD( cTo )
+      DO WHILE Len( aTo ) < 7
+         d++
+         IF Day( d ) == 1 .OR. Day( d ) == 2 .OR. Day( d ) == 31; AAdd( aTo, DToS( d ) ); ENDIF
+      ENDDO
+   ENDIF
+   DO WHILE .T.
+      hPost := PostToTally( cHost, cPort, Eval( bBuild, aFrom[ nF ], aTo[ nT ] ), 600000 )
+      IF ! hPost[ "ok" ]
+         hErr[ "error" ] := hPost[ "error" ]
+         RETURN NIL
+      ENDIF
+      oDoc := ParseTallyXml( hPost[ "text" ], @hErr )
+      IF oDoc == NIL
+         RETURN NIL
+      ENDIF
+      IF XmlFirst( oDoc, "//TXMLSVFROM" ) == NIL .OR. Len( aFrom ) == 1
+         RETURN oDoc   // no objects to report the period, or no period to check
+      ENDIF
+      cGotFrom := XmlDocText( oDoc, "//TXMLSVFROM" )
+      cGotTo := XmlDocText( oDoc, "//TXMLSVTO" )
+      lFromOk := cGotFrom == aFrom[ nF ]
+      lToOk := cGotTo == aTo[ nT ]
+      IF lFromOk .AND. lToOk
+         IF nF > 1 .OR. nT > 1
+            EvalLog( bLog, "WARNING: Tally did not accept the period " + FormatTallyDate( cFrom ) + " to " + FormatTallyDate( cTo ) + ;
+               "; balances are for " + FormatTallyDate( aFrom[ nF ] ) + " to " + FormatTallyDate( aTo[ nT ] ) + "." )
+         ENDIF
+         RETURN oDoc
+      ENDIF
+      IF ! lFromOk; nF++; ENDIF
+      IF ! lToOk; nT++; ENDIF
+      IF nF > Len( aFrom ) .OR. nT > Len( aTo )
+         hErr[ "error" ] := "Tally did not accept a period near " + FormatTallyDate( cFrom ) + " to " + FormatTallyDate( cTo ) + "."
+         RETURN NIL
+      ENDIF
+   ENDDO
+RETURN NIL
+
+STATIC FUNCTION PeriodEchoCompute()
+RETURN "<COMPUTE>TXMLSVFrom:$$PyrlYYYYMMDDFormat:##SVFromDate:&quot;&quot;</COMPUTE>" + ;
+   "<COMPUTE>TXMLSVTo:$$PyrlYYYYMMDDFormat:##SVToDate:&quot;&quot;</COMPUTE>"
+
+/* Start dates on or before cDate, most likely to be accepted first: the usual safe date,
+   then the 31st, 2nd and 1st of earlier months. */
+STATIC FUNCTION FromCandidates( cDate )
+   LOCAL aList := { SafeFromDate( cDate ) }, d := hb_SToD( TallyRequestDate( cDate ) ), n
+   IF Empty( d ); RETURN aList; ENDIF
+   FOR n := 1 TO 3
+      d := d - Day( d )                       // last day of the previous month
+      DO WHILE Day( d ) != 31
+         d := d - Day( d )
+      ENDDO
+      AddUnique( aList, DToS( d ) )
+      AddUnique( aList, DToS( d - Day( d ) + 2 ) )
+      AddUnique( aList, DToS( d - Day( d ) + 1 ) )
+   NEXT
+RETURN aList
+
+/* End dates on or after cDate: the usual safe date, then later 31sts and 1sts. */
+STATIC FUNCTION ToCandidates( cDate )
+   LOCAL aList := { SafeToDate( cDate ) }, d := hb_SToD( TallyRequestDate( cDate ) ), n
+   IF Empty( d ); RETURN aList; ENDIF
+   FOR n := 1 TO 3
+      d := d - Day( d ) + 32
+      d := d - Day( d )                       // last day of this month
+      DO WHILE Day( d ) != 31
+         d := d + 1
+         d := d - Day( d ) + 32
+         d := d - Day( d )
+      ENDDO
+      AddUnique( aList, DToS( d ) )
+      AddUnique( aList, DToS( d + 1 ) )
+      d := d + 1
+   NEXT
+RETURN aList
+
+STATIC PROCEDURE AddUnique( aList, cValue )
+   IF AScan( aList, cValue ) == 0; AAdd( aList, cValue ); ENDIF
+RETURN
+
+/* A part that reports the period Tally applied: <TXMLPERIOD><TXMLSVFROM>..</TXMLSVFROM>.. */
+STATIC FUNCTION PeriodEchoTdl()
+RETURN "<PART NAME='TXMLPeriod'><LINES>TXMLPeriod</LINES><REPEAT>TXMLPeriod : TXMLOneCompany</REPEAT><SCROLLED>Vertical</SCROLLED></PART>" + ;
+   "<LINE NAME='TXMLPeriod'><FIELDS>TXMLPF,TXMLPT</FIELDS><XMLTAG>TXMLPERIOD</XMLTAG></LINE>" + ;
+   "<FIELD NAME='TXMLPF'><SET>$$PyrlYYYYMMDDFormat:##SVFromDate:&quot;&quot;</SET><XMLTAG>TXMLSVFROM</XMLTAG></FIELD>" + ;
+   "<FIELD NAME='TXMLPT'><SET>$$PyrlYYYYMMDDFormat:##SVToDate:&quot;&quot;</SET><XMLTAG>TXMLSVTO</XMLTAG></FIELD>" + ;
+   "<COLLECTION NAME='TXMLOneCompany'><TYPE>Company</TYPE><FILTER>TXMLIsCurrentCompany</FILTER></COLLECTION>" + ;
+   "<SYSTEM TYPE='Formulae' NAME='TXMLIsCurrentCompany'>$Name = ##SVCurrentCompany</SYSTEM>"
 
 /*
  * Tally in Educational mode accepts dates only on the 1st, 2nd and 31st of a month; any
@@ -668,6 +884,140 @@ STATIC FUNCTION TallyRequestDate( cValue )
       RETURN StrZero( Val( aParts[ 3 ] ), 4 ) + StrZero( Val( aParts[ 2 ] ), 2 ) + StrZero( Val( aParts[ 1 ] ), 2 )
    ENDIF
 RETURN c
+
+/*
+ * Counts vouchers per day, and per day the vouchers that carry stock lines, with one light
+ * aggregated request per three months (Tally groups and sums; only one row per day comes back).
+ * Returns { "yyyymmdd" => { nVouchers, nWithStock } }, or NIL if Tally rejected the probe.
+ */
+STATIC FUNCTION ProbeDayCounts( cHost, cPort, cCompany, cFrom, cTo, bLog, bCancel )
+   LOCAL hDays := {=>}, aMonths := PeriodChunks( cFrom, cTo ), aSpans := {}, aMonth, oDoc, oNodes, n, oNode
+   LOCAL cDay, nVch, nInv, nTotal := 0, nTotalInv := 0, nStart := hb_MilliSeconds(), hErr := {=>}, nMonth := 0
+   FOR n := 1 TO Len( aMonths ) STEP 3   // up to three months per request
+      AAdd( aSpans, { aMonths[ n ][ 1 ], aMonths[ Min( n + 2, Len( aMonths ) ) ][ 2 ] } )
+   NEXT
+   EvalLog( bLog, "Counting vouchers per day (" + LTrim( Str( Len( aMonths ) ) ) + " month(s), " + LTrim( Str( Len( aSpans ) ) ) + " request(s))." )
+   FOR EACH aMonth IN aSpans
+      IF Cancelled( bCancel ); RETURN NIL; ENDIF
+      nMonth++
+      s_cStage := "Counting vouchers " + LTrim( Str( nMonth ) ) + " of " + LTrim( Str( Len( aSpans ) ) )
+      oDoc := FetchPeriod( cHost, cPort, {| cSf, cSt | BuildDayCountRequest( cCompany, aMonth[ 1 ], aMonth[ 2 ], cSf, cSt ) }, ;
+         aMonth[ 1 ], aMonth[ 2 ], @hErr, bLog )
+      IF oDoc == NIL
+         IF ! Cancelled( bCancel )
+            EvalLog( bLog, "Voucher count failed: " + hb_HGetDef( hErr, "error", "" ) )
+         ENDIF
+         RETURN NIL
+      ENDIF
+      oNodes := oDoc:selectNodes( "//ROW" )
+      FOR n := 0 TO oNodes:length - 1
+         oNode := oNodes:item( n )
+         cDay := AllTrim( FirstValue( oNode, { "TXMLDAY" } ) )
+         nVch := Val( AllTrim( FirstValue( oNode, { "TXMLCNT" } ) ) )
+         nInv := Val( AllTrim( FirstValue( oNode, { "TXMLINV" } ) ) )
+         IF Len( cDay ) == 8 .AND. nVch > 0
+            IF hb_HHasKey( hDays, cDay )
+               hDays[ cDay ][ 1 ] += nVch
+               hDays[ cDay ][ 2 ] += nInv
+            ELSE
+               hDays[ cDay ] := { nVch, nInv }
+            ENDIF
+            nTotal += nVch
+            nTotalInv += nInv
+         ENDIF
+      NEXT
+   NEXT
+   EvalLog( bLog, "Found " + FormatThousands( nTotal ) + " voucher(s) on " + LTrim( Str( Len( hDays ) ) ) + " day(s); " + ;
+      FormatThousands( nTotalInv ) + " with stock lines (" + LTrim( Str( ( hb_MilliSeconds() - nStart ) / 1000, 10, 1 ) ) + " s)." )
+RETURN hDays
+
+STATIC FUNCTION BuildDayCountRequest( cCompany, cFrom, cTo, cSvFrom, cSvTo )
+RETURN EnvelopeData( "TXMLDayCountReport", StaticVars( cCompany, cSvFrom, cSvTo ), ;
+   "<REPORT NAME='TXMLDayCountReport'><FORMS>TXMLDayCountReport</FORMS></REPORT><FORM NAME='TXMLDayCountReport'>" + ;
+   "<PARTS>TXMLPeriod,TXMLDayCountReport</PARTS><XMLTAG>DATA</XMLTAG></FORM><PART NAME='TXMLDayCountReport'>" + ;
+   "<LINES>TXMLDayCountReport</LINES><REPEAT>TXMLDayCountReport : TXMLDayCounts</REPEAT><SCROLLED>Vertical</SCROLLED></PART>" + ;
+   "<LINE NAME='TXMLDayCountReport'><FIELDS>TXMLDC0,TXMLDC1,TXMLDC2</FIELDS><XMLTAG>ROW</XMLTAG></LINE>" + ;
+   "<FIELD NAME='TXMLDC0'><SET>$TXMLDay</SET><XMLTAG>TXMLDAY</XMLTAG></FIELD>" + ;
+   "<FIELD NAME='TXMLDC1'><SET>$TXMLCnt</SET><XMLTAG>TXMLCNT</XMLTAG></FIELD>" + ;
+   "<FIELD NAME='TXMLDC2'><SET>$TXMLInv</SET><XMLTAG>TXMLINV</XMLTAG></FIELD>" + ;
+   "<COLLECTION NAME='TXMLDayBase'><TYPE>Voucher</TYPE><FETCH>Date</FETCH><FILTER>TXMLInPeriod</FILTER>" + ;
+   "<COMPUTE>TXMLDay:$$PyrlYYYYMMDDFormat:$Date:&quot;&quot;</COMPUTE><COMPUTE>TXMLOne:1</COMPUTE>" + ;
+   "<COMPUTE>TXMLHasInv:If $$NumItems:AllInventoryEntries &gt; 0 Then 1 Else 0</COMPUTE></COLLECTION>" + ;
+   "<COLLECTION NAME='TXMLDayCounts'><SOURCECOLLECTION>TXMLDayBase</SOURCECOLLECTION><BY>TXMLDay:$TXMLDay</BY>" + ;
+   "<AGGRCOMPUTE>TXMLCnt:Sum:$TXMLOne</AGGRCOMPUTE><AGGRCOMPUTE>TXMLInv:Sum:$TXMLHasInv</AGGRCOMPUTE></COLLECTION>" + ;
+   PeriodFilter( cFrom, cTo ) + PeriodEchoTdl() )
+
+/*
+ * Chunks { cFrom, cTo, nVouchers } from the per-day counts (nIdx 1 = all vouchers, 2 = vouchers
+ * with stock lines). Periods with no vouchers are left out: Tally would return nothing for them.
+ * "Vouchers" mode groups consecutive days up to nSize vouchers; a single day with more than
+ * nSize vouchers becomes a chunk of its own.
+ */
+STATIC FUNCTION PlanChunks( hDays, nIdx, cFrom, cTo, cMode, nSize )
+   LOCAL aChunks := {}, aDays := ASort( hb_HKeys( hDays ) ), cDay, nCount, aCur := NIL, aCal, aSpan, d
+   IF Upper( cMode ) == "VOUCHERS"
+      nSize := Max( 100, nSize )
+      FOR EACH cDay IN aDays
+         nCount := hDays[ cDay ][ nIdx ]
+         IF nCount <= 0; LOOP; ENDIF
+         IF aCur != NIL .AND. aCur[ 3 ] + nCount > nSize
+            AAdd( aChunks, aCur )
+            aCur := NIL
+         ENDIF
+         IF aCur == NIL
+            aCur := { cDay, cDay, nCount }
+         ELSE
+            aCur[ 2 ] := cDay
+            aCur[ 3 ] += nCount
+         ENDIF
+      NEXT
+      IF aCur != NIL; AAdd( aChunks, aCur ); ENDIF
+      RETURN aChunks
+   ENDIF
+   aCal := CalendarChunks( cFrom, cTo, cMode )
+   FOR EACH aSpan IN aCal
+      nCount := 0
+      FOR d := hb_SToD( aSpan[ 1 ] ) TO hb_SToD( aSpan[ 2 ] )
+         IF hb_HHasKey( hDays, DToS( d ) )
+            nCount += hDays[ DToS( d ) ][ nIdx ]
+         ENDIF
+      NEXT
+      IF nCount > 0
+         AAdd( aChunks, { aSpan[ 1 ], aSpan[ 2 ], nCount } )
+      ENDIF
+   NEXT
+RETURN aChunks
+
+STATIC FUNCTION CalendarChunks( cFrom, cTo, cMode )
+   LOCAL aChunks := {}, dStart := hb_SToD( TallyRequestDate( cFrom ) ), dEnd := hb_SToD( TallyRequestDate( cTo ) ), d, nDays
+   IF Upper( cMode ) == "WEEK"
+      nDays := 7
+   ELSEIF Upper( cMode ) == "DAY"
+      nDays := 1
+   ELSE
+      RETURN PeriodChunks( cFrom, cTo )
+   ENDIF
+   IF Empty( dStart ) .OR. Empty( dEnd ) .OR. dStart > dEnd
+      RETURN { { cFrom, cTo } }
+   ENDIF
+   d := dStart
+   DO WHILE d <= dEnd
+      AAdd( aChunks, { DToS( d ), DToS( Min( dEnd, d + nDays - 1 ) ) } )
+      d += nDays
+   ENDDO
+RETURN aChunks
+
+STATIC FUNCTION ChunkModeText( cMode, nSize )
+   IF Upper( cMode ) == "VOUCHERS"
+      RETURN "up to " + FormatThousands( Max( 100, nSize ) ) + " vouchers each"
+   ENDIF
+RETURN iif( Upper( cMode ) == "DAY", "daily", Lower( cMode ) + "ly" ) + ", empty periods skipped"
+
+STATIC FUNCTION ChunkCountText( nCount )
+RETURN iif( nCount >= 0, ", " + FormatThousands( nCount ) + " voucher(s)", "" )
+
+STATIC FUNCTION FormatThousands( nValue )
+RETURN AllTrim( Transform( nValue, "999,999,999,999" ) )
 
 STATIC FUNCTION PeriodChunks( cFrom, cTo )
    LOCAL aChunks := {}, dStart := hb_SToD( TallyRequestDate( cFrom ) ), dEnd := hb_SToD( TallyRequestDate( cTo ) )

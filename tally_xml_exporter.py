@@ -956,63 +956,277 @@ def probe_coverage_warning(from_date, to_date, summary):
     return "Potential incomplete voucher coverage from Tally: " + "; ".join(warnings) + ". Check active company, selected period, data exceptions, and rewrite/repair status."
 
 
-def plan_export_chunks(url, company, from_date, to_date, log=None, context=None, warnings=None):
-    start_date = parse_tally_date_value(from_date)
-    end_date = parse_tally_date_value(to_date)
-    if not start_date or not end_date or start_date > end_date:
+# --- Chunked, period-checked requests -------------------------------------------------
+# Each request carries a small part that echoes the period Tally actually applied
+# (<TXMLPERIOD><TXMLSVFROM>/<TXMLSVTO>). Tally ignores a date it will not accept and keeps the
+# period of an earlier request: in Educational mode that happens to most dates and even to
+# some 1sts. Rows are picked by the TXMLInPeriod filter, so any applied period that covers
+# the chunk gives exact rows; if it does not, the request is sent again with the next
+# earlier start / later end date. A per-day voucher count (one light request per three months) plans
+# the chunks, skips periods without vouchers and skips the stock pass when no voucher in
+# the period carries stock lines.
+PERIOD_ECHO_TDL = (
+    "<PART NAME='TXMLPeriod'><LINES>TXMLPeriod</LINES><REPEAT>TXMLPeriod : TXMLOneCompany</REPEAT><SCROLLED>Vertical</SCROLLED></PART>"
+    "<LINE NAME='TXMLPeriod'><FIELDS>TXMLPF,TXMLPT</FIELDS><XMLTAG>TXMLPERIOD</XMLTAG></LINE>"
+    "<FIELD NAME='TXMLPF'><SET>$$PyrlYYYYMMDDFormat:##SVFromDate:&quot;&quot;</SET><XMLTAG>TXMLSVFROM</XMLTAG></FIELD>"
+    "<FIELD NAME='TXMLPT'><SET>$$PyrlYYYYMMDDFormat:##SVToDate:&quot;&quot;</SET><XMLTAG>TXMLSVTO</XMLTAG></FIELD>"
+    "<COLLECTION NAME='TXMLOneCompany'><TYPE>Company</TYPE><FILTER>TXMLIsCurrentCompany</FILTER></COLLECTION>"
+    "<SYSTEM TYPE='Formulae' NAME='TXMLIsCurrentCompany'>$Name = ##SVCurrentCompany</SYSTEM>"
+)
+
+DAY_COUNT_TDL = (
+    "<REPORT NAME='TXMLDayCountReport'><FORMS>TXMLDayCountReport</FORMS></REPORT><FORM NAME='TXMLDayCountReport'>"
+    "<PARTS>TXMLPeriod,TXMLDayCountReport</PARTS><XMLTAG>DATA</XMLTAG></FORM><PART NAME='TXMLDayCountReport'>"
+    "<LINES>TXMLDayCountReport</LINES><REPEAT>TXMLDayCountReport : TXMLDayCounts</REPEAT><SCROLLED>Vertical</SCROLLED></PART>"
+    "<LINE NAME='TXMLDayCountReport'><FIELDS>TXMLDC0,TXMLDC1,TXMLDC2</FIELDS><XMLTAG>ROW</XMLTAG></LINE>"
+    "<FIELD NAME='TXMLDC0'><SET>$TXMLDay</SET><XMLTAG>TXMLDAY</XMLTAG></FIELD>"
+    "<FIELD NAME='TXMLDC1'><SET>$TXMLCnt</SET><XMLTAG>TXMLCNT</XMLTAG></FIELD>"
+    "<FIELD NAME='TXMLDC2'><SET>$TXMLInv</SET><XMLTAG>TXMLINV</XMLTAG></FIELD>"
+    "<COLLECTION NAME='TXMLDayBase'><TYPE>Voucher</TYPE><FETCH>Date</FETCH><FILTER>TXMLInPeriod</FILTER>"
+    "<COMPUTE>TXMLDay:$$PyrlYYYYMMDDFormat:$Date:&quot;&quot;</COMPUTE><COMPUTE>TXMLOne:1</COMPUTE>"
+    "<COMPUTE>TXMLHasInv:If $$NumItems:AllInventoryEntries &gt; 0 Then 1 Else 0</COMPUTE></COLLECTION>"
+    "<COLLECTION NAME='TXMLDayCounts'><SOURCECOLLECTION>TXMLDayBase</SOURCECOLLECTION><BY>TXMLDay:$TXMLDay</BY>"
+    "<AGGRCOMPUTE>TXMLCnt:Sum:$TXMLOne</AGGRCOMPUTE><AGGRCOMPUTE>TXMLInv:Sum:$TXMLHasInv</AGGRCOMPUTE></COLLECTION>"
+)
+
+
+def with_period_echo(report_tdl, report_name):
+    return report_tdl.replace(f"<PARTS>{report_name}</PARTS>", f"<PARTS>TXMLPeriod,{report_name}</PARTS>", 1) + PERIOD_ECHO_TDL
+
+
+def report_envelope(report_name, company, sv_from, sv_to, tdl):
+    company_var = f"<SVCURRENTCOMPANY>{escape(company)}</SVCURRENTCOMPANY>" if company and company != "Unknown" else ""
+    return (
+        f"<ENVELOPE><HEADER><VERSION>1</VERSION><TALLYREQUEST>EXPORT</TALLYREQUEST><TYPE>DATA</TYPE><ID>{report_name}</ID></HEADER>"
+        f"<BODY><DESC><STATICVARIABLES><SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>{company_var}"
+        f"<SVFROMDATE TYPE='Date'>{escape(sv_from)}</SVFROMDATE><SVTODATE TYPE='Date'>{escape(sv_to)}</SVTODATE></STATICVARIABLES>"
+        f"<TDL><TDLMESSAGE>{tdl}</TDLMESSAGE></TDL></DESC></BODY></ENVELOPE>"
+    )
+
+
+def sv_from_candidates(from_date):
+    """Start dates on or before from_date: the usual safe date, then the 31st, 2nd and 1st of earlier months."""
+    dates = [safe_period(from_date, from_date)[0]]
+    start = parse_tally_date_value(from_date)
+    if not start:
+        return dates
+    day = start
+    for _ in range(3):
+        day = day.replace(day=1) - timedelta(days=1)
+        while day.day != 31:
+            day = day.replace(day=1) - timedelta(days=1)
+        for candidate in (day, day.replace(day=2), day.replace(day=1)):
+            if candidate.strftime("%Y%m%d") not in dates:
+                dates.append(candidate.strftime("%Y%m%d"))
+    return dates
+
+
+def sv_to_candidates(to_date):
+    """End dates on or after to_date: the usual safe date, then later 31sts and the 1sts after them."""
+    dates = [safe_period(to_date, to_date)[1]]
+    end = parse_tally_date_value(to_date)
+    if not end:
+        return dates
+    day = end
+    for _ in range(3):
+        day = day.replace(day=calendar.monthrange(day.year, day.month)[1])
+        while day.day != 31:
+            day = day + timedelta(days=1)
+            day = day.replace(day=calendar.monthrange(day.year, day.month)[1])
+        for candidate in (day, day + timedelta(days=1)):
+            if candidate.strftime("%Y%m%d") not in dates:
+                dates.append(candidate.strftime("%Y%m%d"))
+        day = day + timedelta(days=1)
+    return dates
+
+
+def applied_period(xml_text):
+    match = re.search(r"<TXMLPERIOD>\s*<TXMLSVFROM>\s*(\d{8})\s*</TXMLSVFROM>\s*<TXMLSVTO>\s*(\d{8})\s*</TXMLSVTO>", xml_text or "")
+    return match.groups() if match else None
+
+
+def fetch_verified(post, build, from_date, to_date, log=None):
+    """post(xml) -> response text; build(sv_from, sv_to) -> request xml for the chunk from_date..to_date."""
+    chunk_from, chunk_to = tally_request_date(from_date), tally_request_date(to_date)
+    starts, ends = sv_from_candidates(chunk_from), sv_to_candidates(chunk_to)
+    i = j = 0
+    while True:
+        xml = post(build(starts[i], ends[j]))
+        got = applied_period(xml)
+        if not got:
+            return xml
+        from_ok, to_ok = got[0] <= chunk_from, got[1] >= chunk_to
+        if from_ok and to_ok:
+            return xml
         if log:
-            log("Could not parse date range for chunk planning; using one request.")
-        return [make_date_chunk(from_date, to_date)]
+            log(f"Tally applied {format_tally_date(got[0])} to {format_tally_date(got[1])} for "
+                f"{format_tally_date(chunk_from)} to {format_tally_date(chunk_to)}; retrying with other dates.")
+        i += 0 if from_ok else 1
+        j += 0 if to_ok else 1
+        if i >= len(starts) or j >= len(ends):
+            raise ValueError(f"Tally did not accept a period covering {format_tally_date(chunk_from)} to "
+                             f"{format_tally_date(chunk_to)} (it kept {format_tally_date(got[0])} to {format_tally_date(got[1])}).")
+
+
+def probe_day_counts(post, company, from_date, to_date, log=None):
+    """{yyyymmdd: [vouchers, vouchers with stock lines]} from one light request per three months, or None."""
+    start, end = parse_tally_date_value(from_date), parse_tally_date_value(to_date)
+    if not start or not end or start > end:
+        return None
+    days = {}
+    started = time.perf_counter()
     try:
-        total, counts_by_month, counts_by_day, entries = probe_vouchers(url, company, from_date, to_date, log, context)
-        summary = probe_summary_from_counts(total, counts_by_day, entries)
-        warning = probe_coverage_warning(from_date, to_date, summary)
-        if warning:
-            if warnings is not None:
-                warnings.append(warning)
-            if log:
-                log(f"WARNING: {warning}")
-        target_vouchers_per_chunk = int(os.environ.get("TALLYXML_CHUNK_VOUCHERS", "1000") or "1000")
-        target_vouchers_per_chunk = max(250, target_vouchers_per_chunk)
-        if total <= target_vouchers_per_chunk:
-            chunks = [make_date_chunk(tally_request_date(from_date), tally_request_date(to_date), total)]
-            if log:
-                log(f"Chunk plan: one full-period request because probe count is <= {target_vouchers_per_chunk}.")
-            return chunks
-        if entries:
-            chunks = build_masterid_chunks(entries, start_date, end_date, max_vouchers=target_vouchers_per_chunk)
-            if log:
-                first_chunk = chunk_label(chunks[0]) if chunks else "none"
-                last_chunk = chunk_label(chunks[-1]) if chunks else "none"
-                max_chunk_count = max((chunk.get("expected_count") or 0) for chunk in chunks) if chunks else 0
-                log(
-                    f"Chunk plan: {len(chunks)} MasterID chunk(s), target <= {target_vouchers_per_chunk} "
-                    f"probed vouchers each, max planned {max_chunk_count}. First: {first_chunk}. Last: {last_chunk}."
-                )
-            return chunks
-        if counts_by_day:
-            chunks = build_count_date_chunks(counts_by_day, start_date, end_date, max_vouchers=target_vouchers_per_chunk)
-            if log:
-                first_chunk = chunk_label(chunks[0]) if chunks else "none"
-                last_chunk = chunk_label(chunks[-1]) if chunks else "none"
-                max_chunk_count = max((chunk.get("expected_count") or 0) for chunk in chunks) if chunks else 0
-                log(
-                    f"Chunk plan: {len(chunks)} date-range chunk(s), target <= {target_vouchers_per_chunk} "
-                    f"probed vouchers each, max planned {max_chunk_count}. First: {first_chunk}. Last: {last_chunk}."
-                )
-            return chunks
-        max_month = max(counts_by_month.values() or [0])
-        mode = "monthly" if max_month <= 2000 else "weekly"
+        months = split_period(start, end, "monthly")
+        for first in range(0, len(months), 3):  # up to three months per request
+            m_from, m_to = months[first][0].strftime("%Y%m%d"), months[min(first + 2, len(months) - 1)][1].strftime("%Y%m%d")
+            tdl = DAY_COUNT_TDL + period_filter_xml(m_from, m_to) + PERIOD_ECHO_TDL
+            xml = fetch_verified(post, lambda sv_from, sv_to: report_envelope("TXMLDayCountReport", company, sv_from, sv_to, tdl), m_from, m_to, log)
+            for row in ET.fromstring(xml_cleanup(xml).encode("utf-8")).iter():
+                if strip_ns(row.tag).upper() != "ROW":
+                    continue
+                day = clean_text(direct_child_text(row, "TXMLDAY"))
+                vouchers = int(float(clean_text(direct_child_text(row, "TXMLCNT")) or 0))
+                with_stock = int(float(clean_text(direct_child_text(row, "TXMLINV")) or 0))
+                if len(day) == 8 and vouchers > 0:
+                    counts = days.setdefault(day, [0, 0])
+                    counts[0] += vouchers
+                    counts[1] += with_stock
     except Exception as exc:
-        mode = "monthly"
+        if type(exc).__name__ == "ExportCancelled":
+            raise
         if log:
-            log(f"Probe failed: {exc}. Falling back to monthly chunks.")
-    chunks = [make_date_chunk(start.strftime("%Y%m%d"), end.strftime("%Y%m%d")) for start, end in split_period(start_date, end_date, mode)]
+            log(f"Could not count vouchers per day ({exc}); using monthly chunks.")
+        return None
     if log:
-        first_chunk = chunk_label(chunks[0]) if chunks else "none"
-        last_chunk = chunk_label(chunks[-1]) if chunks else "none"
-        log(f"Chunk plan: {len(chunks)} {mode} chunk(s). First: {first_chunk}. Last: {last_chunk}.")
+        log(f"Found {sum(c[0] for c in days.values()):,} voucher(s) on {len(days)} day(s); "
+            f"{sum(c[1] for c in days.values()):,} with stock lines ({time.perf_counter() - started:.1f} s).")
+    return days
+
+
+def plan_chunks(days, index, from_date, to_date, chunk_by="Vouchers", chunk_size=5000):
+    """[(from, to, vouchers)] for index 0 (all vouchers) or 1 (vouchers with stock lines).
+    Periods without vouchers are left out. "Vouchers" groups consecutive days up to chunk_size
+    vouchers; a single day with more becomes a chunk of its own. Without counts: monthly."""
+    start, end = parse_tally_date_value(from_date), parse_tally_date_value(to_date)
+    if not start or not end or start > end:
+        return [(tally_request_date(from_date), tally_request_date(to_date), None)]
+    if days is None:
+        return [(a.strftime("%Y%m%d"), b.strftime("%Y%m%d"), None) for a, b in split_period(start, end, "monthly")]
+    mode = (chunk_by or "Vouchers").strip().lower()
+    chunks = []
+    if mode == "vouchers":
+        size = max(100, int(chunk_size or 5000))
+        current = None
+        for day in sorted(days):
+            count = days[day][index]
+            if count <= 0:
+                continue
+            if current and current[2] + count > size:
+                chunks.append(tuple(current))
+                current = None
+            if current is None:
+                current = [day, day, count]
+            else:
+                current[1] = day
+                current[2] += count
+        if current:
+            chunks.append(tuple(current))
+        return chunks
+    split_mode = {"day": "daily", "week": "weekly"}.get(mode, "monthly")
+    for span_start, span_end in split_period(start, end, split_mode):
+        count, day = 0, span_start
+        while day <= span_end:
+            count += days.get(day.strftime("%Y%m%d"), [0, 0])[index]
+            day += timedelta(days=1)
+        if count > 0:
+            chunks.append((span_start.strftime("%Y%m%d"), span_end.strftime("%Y%m%d"), count))
     return chunks
+# --- end of chunked, period-checked requests -------------------------------------------
+
+
+# Chunk settings: CHUNK_BY is "Vouchers" (up to CHUNK_SIZE vouchers per request), "Month", "Week"
+# or "Day". The window sets them; the environment variables give the defaults.
+CHUNK_BY = os.environ.get("TALLYXML_CHUNK_BY", "Vouchers")
+CHUNK_SIZE = int(os.environ.get("TALLYXML_CHUNK_VOUCHERS", "5000") or "5000")
+_DAY_COUNT_CACHE = {}
+
+
+def plan_export_chunks(url, company, from_date, to_date, log=None, context=None, warnings=None, table_name=""):
+    """Date chunks from the per-day voucher count (counted once per load and reused for the stock pass)."""
+    key = (url, company, tally_request_date(from_date), tally_request_date(to_date))
+    if key not in _DAY_COUNT_CACHE:
+        if log:
+            log("Counting vouchers per day.")
+        _DAY_COUNT_CACHE[key] = probe_day_counts(lambda xml_text: post_to_tally(url, xml_text, timeout=600, context=context),
+                                                 company, from_date, to_date, log)
+    index = 1 if "inventory" in table_name else 0
+    planned = plan_chunks(_DAY_COUNT_CACHE[key], index, from_date, to_date, CHUNK_BY, CHUNK_SIZE)
+    if log:
+        mode = (CHUNK_BY or "Vouchers").strip().lower()
+        how = f"up to {max(100, int(CHUNK_SIZE or 5000)):,} vouchers each" if mode == "vouchers" else f"{ {'day': 'daily'}.get(mode, mode + 'ly') }, empty periods skipped"
+        if index == 1 and not planned:
+            log("No vouchers with stock lines in this period; stock-voucher rows skipped.")
+        else:
+            log(f"Chunk plan for {table_name or 'rows'}: {len(planned)} chunk(s), {how}.")
+    return [make_date_chunk(chunk_from, chunk_to, count) for chunk_from, chunk_to, count in planned]
+
+
+# --- Balances for the load period ----------------------------------------------------
+# Ledger and stock-item balances are computed by Tally for the request period, so it must be
+# the load period itself. Tally ignores a date it will not accept and keeps an earlier
+# request's period (Educational mode), so each object also reports the period Tally applied
+# (TXMLSVFROM / TXMLSVTO). The exact dates are tried first; if Tally refuses them, the
+# nearest dates it accepts are used and a warning is logged. A licensed Tally takes the exact dates.
+PERIOD_ECHO_COMPUTE = (
+    "<COMPUTE>TXMLSVFrom:$$PyrlYYYYMMDDFormat:##SVFromDate:&quot;&quot;</COMPUTE>"
+    "<COMPUTE>TXMLSVTo:$$PyrlYYYYMMDDFormat:##SVToDate:&quot;&quot;</COMPUTE>"
+)
+
+
+def _echoed_dates(xml_text):
+    got_from = re.search(r"<TXMLSVFROM[^>]*>\s*(\d{8})\s*</TXMLSVFROM>", xml_text or "")
+    got_to = re.search(r"<TXMLSVTO[^>]*>\s*(\d{8})\s*</TXMLSVTO>", xml_text or "")
+    if not got_from and not got_to and "TXMLSVFROM" not in (xml_text or ""):
+        return None
+    return (got_from.group(1) if got_from else ""), (got_to.group(1) if got_to else "")
+
+
+def _nearby_dates(value, step):
+    """Dates Tally may accept near value: 31sts, 1sts and 2nds, going back (step -1) or forward (+1)."""
+    day = datetime.strptime(value, "%Y%m%d").date()
+    found = []
+    probe = day
+    while len(found) < 6:
+        probe += timedelta(days=step)
+        if probe.day in (1, 2, 31) and probe.strftime("%Y%m%d") not in found:
+            found.append(probe.strftime("%Y%m%d"))
+    return found
+
+
+def fetch_exact_period(post, build, from_date, to_date, log=None):
+    """post(xml) -> text; build(sv_from, sv_to) -> request xml whose collection includes PERIOD_ECHO_COMPUTE."""
+    exact_from, exact_to = tally_request_date(from_date), tally_request_date(to_date)
+    if not (exact_from.isdigit() and len(exact_from) == 8 and exact_to.isdigit() and len(exact_to) == 8):
+        return post(build(exact_from, exact_to))
+    starts = [exact_from] + _nearby_dates(exact_from, -1)
+    ends = [exact_to] + _nearby_dates(exact_to, 1)
+    i = j = 0
+    while True:
+        xml = post(build(starts[i], ends[j]))
+        got = _echoed_dates(xml)
+        if got is None:
+            return xml
+        from_ok, to_ok = got[0] == starts[i], got[1] == ends[j]
+        if from_ok and to_ok:
+            if log and (i or j):
+                log(f"WARNING: Tally did not accept the period {format_tally_date(exact_from)} to {format_tally_date(exact_to)}; "
+                    f"balances are for {format_tally_date(starts[i])} to {format_tally_date(ends[j])}.")
+            return xml
+        i += 0 if from_ok else 1
+        j += 0 if to_ok else 1
+        if i >= len(starts) or j >= len(ends):
+            raise ValueError(f"Tally did not accept a period near {format_tally_date(exact_from)} to {format_tally_date(exact_to)}.")
+# --- end of balances for the load period ---------------------------------------------
 
 
 def cache_file_path(company, table_name, from_date, to_date, master_from=None, master_to=None):
@@ -1024,7 +1238,7 @@ def cache_file_path(company, table_name, from_date, to_date, master_from=None, m
         clean_text(to_date),
         clean_text(master_from),
         clean_text(master_to),
-        "xml-v8",
+        "xml-v10",
     ])
     file_name = hashlib.sha1(key_text.encode("utf-8", errors="ignore")).hexdigest() + ".xml"
     return os.path.join(cache_root, file_name)
@@ -1042,14 +1256,21 @@ def remove_cached_chunk(company, table_name, chunk):
 
 
 def fetch_xml_cached(url, xml_text, company, table_name, chunk, log=None, context=None):
+    """xml_text: request XML, or build(sv_from, sv_to) -> request XML, whose response is checked by fetch_verified."""
     label = chunk_label(chunk)
+
+    def request_tally():
+        if callable(xml_text):
+            return fetch_verified(lambda text: post_to_tally(url, text, context=context), xml_text, chunk["from_date"], chunk["to_date"], log)
+        return post_to_tally(url, xml_text, context=context)
+
     verbose = verbose_chunk_logging()
     if context:
         context.check_cancelled()
     if os.environ.get("TALLYXML_DISABLE_CACHE") == "1":
         if log and verbose:
             log(f"{table_name} {label}: cache disabled; requesting Tally.")
-        return post_to_tally(url, xml_text, context=context)
+        return request_tally()
     path = cache_file_path(company, table_name, chunk["from_date"], chunk["to_date"], chunk.get("master_from"), chunk.get("master_to"))
     try:
         if os.path.exists(path):
@@ -1068,7 +1289,7 @@ def fetch_xml_cached(url, xml_text, company, table_name, chunk, log=None, contex
             if log and verbose:
                 log(f"{table_name} {label}: requesting Tally (attempt {attempt + 1}/3).")
             started = time.perf_counter()
-            xml = post_to_tally(url, xml_text, context=context)
+            xml = request_tally()
             elapsed = time.perf_counter() - started
             if context:
                 context.check_cancelled()
@@ -1096,7 +1317,7 @@ def fetch_xml_cached(url, xml_text, company, table_name, chunk, log=None, contex
 
 def fetch_chunked_rows(url, company, from_date, to_date, table_name, build_request, parse_chunk, log=None, context=None, warnings=None):
     rows = []
-    chunks = plan_export_chunks(url, company, from_date, to_date, log, context, warnings)
+    chunks = plan_export_chunks(url, company, from_date, to_date, log, context, warnings, table_name)
     if log:
         log(f"{table_name}: starting {len(chunks)} chunk(s).")
     incomplete_chunks = 0
@@ -1142,7 +1363,8 @@ def fetch_chunked_rows(url, company, from_date, to_date, table_name, build_reque
         try:
             if detail_log:
                 log(f"{table_name}: {display_name} started ({chunk_label(chunk)}).")
-            xml = fetch_xml_cached(url, build_request(company, chunk_from, chunk_to, chunk.get("master_from"), chunk.get("master_to")), company, table_name, chunk, log, context)
+            xml = fetch_xml_cached(url, lambda sv_from, sv_to: build_request(company, chunk_from, chunk_to, chunk.get("master_from"), chunk.get("master_to"), sv_from, sv_to),
+                                   company, table_name, chunk, log, context)
             root = parse_xml_root(xml)
             if context:
                 context.check_cancelled()
@@ -1210,7 +1432,7 @@ def fetch_chunked_rows(url, company, from_date, to_date, table_name, build_reque
 
 def fetch_chunked_rows_stream(url, company, from_date, to_date, table_name, build_request, parse_chunk, handle_rows, log=None, context=None, warnings=None):
     total_rows = 0
-    chunks = plan_export_chunks(url, company, from_date, to_date, log, context, warnings)
+    chunks = plan_export_chunks(url, company, from_date, to_date, log, context, warnings, table_name)
     if log:
         log(f"{table_name}: starting {len(chunks)} chunk(s).")
     incomplete_chunks = 0
@@ -1256,7 +1478,8 @@ def fetch_chunked_rows_stream(url, company, from_date, to_date, table_name, buil
         try:
             if detail_log:
                 log(f"{table_name}: {display_name} started ({chunk_label(chunk)}).")
-            xml = fetch_xml_cached(url, build_request(company, chunk_from, chunk_to, chunk.get("master_from"), chunk.get("master_to")), company, table_name, chunk, log, context)
+            xml = fetch_xml_cached(url, lambda sv_from, sv_to: build_request(company, chunk_from, chunk_to, chunk.get("master_from"), chunk.get("master_to"), sv_from, sv_to),
+                                   company, table_name, chunk, log, context)
             root = parse_xml_root(xml)
             if context:
                 context.check_cancelled()
@@ -1324,10 +1547,13 @@ def fetch_chunked_rows_stream(url, company, from_date, to_date, table_name, buil
     return total_rows
 
 
-def build_ledger_request_xml(company):
+def build_ledger_request_xml(company, sv_from="", sv_to=""):
     static_vars = ["<SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>"]
     if company:
         static_vars.append(f"<SVCURRENTCOMPANY>{escape(company)}</SVCURRENTCOMPANY>")
+    # Opening/closing balances are for this period (see fetch_exact_period).
+    if sv_from and sv_to:
+        static_vars.append(f"<SVFROMDATE TYPE='Date'>{escape(sv_from)}</SVFROMDATE><SVTODATE TYPE='Date'>{escape(sv_to)}</SVTODATE>")
 
     return (
         "<ENVELOPE><HEADER><VERSION>1</VERSION><TALLYREQUEST>EXPORT</TALLYREQUEST>"
@@ -1340,6 +1566,7 @@ def build_ledger_request_xml(company):
         "<COMPUTE>CurrencyFormalName:$FormalName:Currency:$CurrencyName</COMPUTE>"
         "<COMPUTE>CurrencySymbol:$UnicodeSymbol:Currency:$CurrencyName</COMPUTE>"
         "<COMPUTE>CurrencyOriginalSymbol:$OriginalSymbol:Currency:$CurrencyName</COMPUTE>"
+        f"{PERIOD_ECHO_COMPUTE if sv_from and sv_to else ''}"
         "</COLLECTION>"
         "</TDLMESSAGE></TDL></DESC></BODY></ENVELOPE>"
     )
@@ -1401,15 +1628,16 @@ VOUCHER_ROWS_TDL = (
 )
 
 
-def build_flat_voucher_request_xml(company, from_date, to_date, master_from=None, master_to=None):
+def build_flat_voucher_request_xml(company, from_date, to_date, master_from=None, master_to=None, sv_from=None, sv_to=None):
     static_vars = ["<SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>"]
     if company:
         static_vars.append(f"<SVCURRENTCOMPANY>{escape(company)}</SVCURRENTCOMPANY>")
-    sv_from, sv_to = safe_period(from_date, to_date)
+    if not sv_from or not sv_to:
+        sv_from, sv_to = safe_period(from_date, to_date)
     static_vars.append(f"<SVFROMDATE TYPE='Date'>{escape(sv_from)}</SVFROMDATE>")
     static_vars.append(f"<SVTODATE TYPE='Date'>{escape(sv_to)}</SVTODATE>")
     collection_filter, filter_formula = masterid_filter_xml(master_from, master_to)
-    tdl = VOUCHER_ROWS_TDL.replace("<FILTER>TXMLInPeriod</FILTER>", "<FILTER>TXMLInPeriod</FILTER>" + collection_filter, 1)
+    tdl = with_period_echo(VOUCHER_ROWS_TDL, "TXMLVoucherRowsReport").replace("<FILTER>TXMLInPeriod</FILTER>", "<FILTER>TXMLInPeriod</FILTER>" + collection_filter, 1)
 
     return (
         "<ENVELOPE><HEADER><VERSION>1</VERSION><TALLYREQUEST>EXPORT</TALLYREQUEST>"
@@ -1424,8 +1652,9 @@ def build_stock_item_request_xml(company, from_date="", to_date=""):
     if company:
         static_vars.append(f"<SVCURRENTCOMPANY>{escape(company)}</SVCURRENTCOMPANY>")
     # Pass the period explicitly: without it Tally values stock over whatever period an
-    # earlier request left behind.
-    if parse_tally_date_value(from_date) and parse_tally_date_value(to_date):
+    # earlier request left behind (see fetch_exact_period).
+    echo = PERIOD_ECHO_COMPUTE if parse_tally_date_value(from_date) and parse_tally_date_value(to_date) else ""
+    if echo:
         static_vars.append(f"<SVFROMDATE TYPE='Date'>{escape(tally_request_date(from_date))}</SVFROMDATE>")
         static_vars.append(f"<SVTODATE TYPE='Date'>{escape(tally_request_date(to_date))}</SVTODATE>")
 
@@ -1439,6 +1668,7 @@ def build_stock_item_request_xml(company, from_date="", to_date=""):
         "<COMPUTE>ClosingBalance:$_ClosingBalance</COMPUTE>"
         "<COMPUTE>ClosingValue:$_ClosingValue</COMPUTE>"
         "<COMPUTE>ClosingRate:$_ClosingRate</COMPUTE>"
+        f"{echo}"
         "</COLLECTION>"
         "</TDLMESSAGE></TDL></DESC></BODY></ENVELOPE>"
     )
@@ -1484,15 +1714,16 @@ INVENTORY_ROWS_TDL = (
 )
 
 
-def build_flat_inventory_entries_request_xml(company, from_date, to_date, master_from=None, master_to=None):
+def build_flat_inventory_entries_request_xml(company, from_date, to_date, master_from=None, master_to=None, sv_from=None, sv_to=None):
     static_vars = ["<SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>"]
     if company:
         static_vars.append(f"<SVCURRENTCOMPANY>{escape(company)}</SVCURRENTCOMPANY>")
-    sv_from, sv_to = safe_period(from_date, to_date)
+    if not sv_from or not sv_to:
+        sv_from, sv_to = safe_period(from_date, to_date)
     static_vars.append(f"<SVFROMDATE TYPE='Date'>{escape(sv_from)}</SVFROMDATE>")
     static_vars.append(f"<SVTODATE TYPE='Date'>{escape(sv_to)}</SVTODATE>")
     collection_filter, filter_formula = masterid_filter_xml(master_from, master_to)
-    tdl = INVENTORY_ROWS_TDL.replace("<FILTER>TXMLInPeriod</FILTER>", "<FILTER>TXMLInPeriod</FILTER>" + collection_filter, 1)
+    tdl = with_period_echo(INVENTORY_ROWS_TDL, "TXMLInventoryRowsReport").replace("<FILTER>TXMLInPeriod</FILTER>", "<FILTER>TXMLInPeriod</FILTER>" + collection_filter, 1)
 
     return (
         "<ENVELOPE><HEADER><VERSION>1</VERSION><TALLYREQUEST>EXPORT</TALLYREQUEST>"
@@ -1833,6 +2064,7 @@ def parse_flat_inventory_entries(root, company):
 
 
 def load_tally_data(host, port, company, from_date, to_date, log=None, context=None):
+    _DAY_COUNT_CACHE.clear()
     load_started = time.perf_counter()
     warnings = []
     url = f"http://{host}:{port}"
@@ -1878,7 +2110,7 @@ def load_tally_data(host, port, company, from_date, to_date, log=None, context=N
     if log:
         log("Fetching ledgers.")
     started = time.perf_counter()
-    ledger_root = parse_xml_root(post_to_tally(url, build_ledger_request_xml(selected_company), context=context))
+    ledger_root = parse_xml_root(fetch_exact_period(lambda xml_text: post_to_tally(url, xml_text, context=context), lambda sv_from, sv_to: build_ledger_request_xml(selected_company, sv_from, sv_to), from_date, to_date, log))
     ledger_rows = parse_ledgers(ledger_root, group_map)
     ledger_meta = {row["Name"]: row for row in ledger_rows}
     ledger_lookup = build_ledger_lookup(ledger_root)
@@ -1915,7 +2147,7 @@ def load_tally_data(host, port, company, from_date, to_date, log=None, context=N
     if log:
         log("Fetching stock items.")
     started = time.perf_counter()
-    stock_item_root = parse_xml_root(post_to_tally(url, build_stock_item_request_xml(selected_company, from_date, to_date), context=context))
+    stock_item_root = parse_xml_root(fetch_exact_period(lambda xml_text: post_to_tally(url, xml_text, context=context), lambda sv_from, sv_to: build_stock_item_request_xml(selected_company, sv_from, sv_to), from_date, to_date, log))
     stock_item_rows = parse_stock_items(stock_item_root)
     if log:
         log(f"Stock items parsed in {time.perf_counter() - started:.1f}s. Rows: {len(stock_item_rows)}.")
@@ -2000,6 +2232,7 @@ def load_tally_data(host, port, company, from_date, to_date, log=None, context=N
 
 
 def load_tally_data_csv_backed(host, port, company, from_date, to_date, log=None, context=None):
+    _DAY_COUNT_CACHE.clear()
     load_started = time.perf_counter()
     warnings = []
     url = f"http://{host}:{port}"
@@ -2060,7 +2293,7 @@ def load_tally_data_csv_backed(host, port, company, from_date, to_date, log=None
         if log:
             log("Fetching ledgers.")
         started = time.perf_counter()
-        ledger_root = parse_xml_root(post_to_tally(url, build_ledger_request_xml(selected_company), context=context))
+        ledger_root = parse_xml_root(fetch_exact_period(lambda xml_text: post_to_tally(url, xml_text, context=context), lambda sv_from, sv_to: build_ledger_request_xml(selected_company, sv_from, sv_to), from_date, to_date, log))
         ledger_rows = parse_ledgers(ledger_root, group_map)
         ledger_meta = {row["Name"]: row for row in ledger_rows}
         ledger_lookup = build_ledger_lookup(ledger_root)
@@ -2098,7 +2331,7 @@ def load_tally_data_csv_backed(host, port, company, from_date, to_date, log=None
         if log:
             log("Fetching stock items.")
         started = time.perf_counter()
-        stock_item_root = parse_xml_root(post_to_tally(url, build_stock_item_request_xml(selected_company, from_date, to_date), context=context))
+        stock_item_root = parse_xml_root(fetch_exact_period(lambda xml_text: post_to_tally(url, xml_text, context=context), lambda sv_from, sv_to: build_stock_item_request_xml(selected_company, sv_from, sv_to), from_date, to_date, log))
         stock_item_rows = parse_stock_items(stock_item_root)
         stock_item_count = write_rows_to_csv(stock_item_writer, stock_item_rows, STOCK_ITEM_COLUMNS, selected_company, from_date, to_date)
         if log:
@@ -2171,6 +2404,8 @@ class TallyDesktopApp:
         self.stats_var = tk.StringVar(value="Voucher Rows: 0 | All Voucher Rows: 0 | Ledgers: 0 | Stock Items: 0 | Stock Voucher Rows: 0")
         self.export_dir_var = tk.StringVar()
         self.overwrite_var = tk.BooleanVar(value=False)
+        self.chunk_by_var = tk.StringVar(value=CHUNK_BY if CHUNK_BY in ("Vouchers", "Month", "Week", "Day") else "Vouchers")
+        self.chunk_size_var = tk.StringVar(value=str(CHUNK_SIZE))
 
         self.tables = {
             "voucher_df": CsvBackedTable("", VOUCHER_COLUMNS, 0),
@@ -2188,6 +2423,7 @@ class TallyDesktopApp:
         self.is_closing = False
         self._build_ui()
         self._load_export_settings()
+        self.chunk_size_entry.configure(state="normal" if self.chunk_by_var.get() == "Vouchers" else "disabled")
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self._log(f"Log file: {self.log_file_path}")
 
@@ -2213,6 +2449,10 @@ class TallyDesktopApp:
                 self.export_dir_var.set(lines[0])
             if len(lines) > 1:
                 self.overwrite_var.set(lines[1].strip().lower() in {"1", "true", "yes"})
+            if len(lines) > 2 and lines[2].strip() in ("Vouchers", "Month", "Week", "Day"):
+                self.chunk_by_var.set(lines[2].strip())
+            if len(lines) > 3 and lines[3].strip().isdigit():
+                self.chunk_size_var.set(lines[3].strip())
         except OSError:
             pass
 
@@ -2221,8 +2461,21 @@ class TallyDesktopApp:
             with open(self._settings_file_path(), "w", encoding="utf-8") as handle:
                 handle.write(f"{self.export_dir_var.get().strip()}\n")
                 handle.write("1\n" if self.overwrite_var.get() else "0\n")
+                handle.write(f"{self.chunk_by_var.get()}\n{self.chunk_size_var.get().strip()}\n")
         except OSError:
             pass
+
+    def _chunk_setting_changed(self):
+        size = self.chunk_size_var.get().strip()
+        self.chunk_size_var.set(str(max(100, int(size))) if size.isdigit() else "5000")
+        self.chunk_size_entry.configure(state="normal" if self.chunk_by_var.get() == "Vouchers" else "disabled")
+        self._save_export_settings()
+
+    def _apply_chunk_settings(self):
+        global CHUNK_BY, CHUNK_SIZE
+        CHUNK_BY = self.chunk_by_var.get() or "Vouchers"
+        size = self.chunk_size_var.get().strip()
+        CHUNK_SIZE = max(100, int(size)) if size.isdigit() else 5000
 
     def choose_export_directory(self):
         folder = filedialog.askdirectory(initialdir=self.export_dir_var.get().strip() or os.getcwd())
@@ -2271,8 +2524,19 @@ class TallyDesktopApp:
         self.to_entry = ttk.Entry(connection, width=28)
         self.to_entry.grid(row=4, column=1, sticky="ew", pady=2)
 
+        ttk.Label(connection, text="Chunks").grid(row=5, column=0, sticky="w")
+        chunk_row = ttk.Frame(connection)
+        chunk_row.grid(row=5, column=1, sticky="ew", pady=2)
+        self.chunk_by_combo = ttk.Combobox(chunk_row, textvariable=self.chunk_by_var, values=("Vouchers", "Month", "Week", "Day"), width=10, state="readonly")
+        self.chunk_by_combo.pack(side="left")
+        self.chunk_by_combo.bind("<<ComboboxSelected>>", lambda _event: self._chunk_setting_changed())
+        self.chunk_size_entry = ttk.Entry(chunk_row, textvariable=self.chunk_size_var, width=8, justify="right")
+        self.chunk_size_entry.pack(side="left", padx=(6, 4))
+        self.chunk_size_entry.bind("<FocusOut>", lambda _event: self._chunk_setting_changed())
+        ttk.Label(chunk_row, text="vouchers per request").pack(side="left")
+
         button_row = ttk.Frame(connection)
-        button_row.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+        button_row.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(8, 0))
         self.connect_button = ttk.Button(button_row, text="Connect", command=self.connect_tally)
         self.connect_button.pack(side="left")
         self.load_button = ttk.Button(button_row, text="Load Tables", command=self.load_tables)
@@ -2283,7 +2547,7 @@ class TallyDesktopApp:
         self.progress.pack(side="left", padx=(10, 0))
 
         maintenance_row = ttk.Frame(connection)
-        maintenance_row.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        maintenance_row.grid(row=7, column=0, columnspan=2, sticky="ew", pady=(6, 0))
         self.clear_cache_button = ttk.Button(maintenance_row, text="Clear Cache", command=self.clear_cache)
         self.clear_cache_button.pack(side="left")
         self.clear_logs_button = ttk.Button(maintenance_row, text="Clear Logs", command=self.clear_logs)
@@ -2533,6 +2797,7 @@ class TallyDesktopApp:
                 company = self.company_entry.get().strip()
                 from_date = self.from_entry.get().strip()
                 to_date = self.to_entry.get().strip()
+                self._apply_chunk_settings()
                 data = load_tally_data_csv_backed(host, port, company, from_date, to_date, log=self._log_from_worker, context=context)
                 self._call_ui(lambda: self._apply_loaded_data(data))
             except ExportCancelled as exc:

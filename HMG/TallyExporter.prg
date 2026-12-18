@@ -1,7 +1,7 @@
 #include "hmg.ch"
 
 #define APP_TITLE "Tally HMG Exporter"
-#define APP_VERSION "1.1.1"
+#define APP_VERSION "1.2.0"
 #define PROJECT_URL "https://github.com/SRathinaGiri/TallyPy/tree/main/HMG"
 STATIC s_hBundle := {=>}
 STATIC s_lBusy := .F.
@@ -42,7 +42,7 @@ FUNCTION Main()
          BUTTON BtnLoad CAPTION "Load" PICTURE "BTN_LOAD" ;
             TOOLTIP "Load all tables. This is enabled after a successful connection." ACTION LoadTables() SEPARATOR
          BUTTON BtnCancel CAPTION "Cancel" PICTURE "BTN_CANCEL" ;
-            TOOLTIP "Request cancellation after the current Tally request finishes." ACTION RequestCancel() SEPARATOR
+            TOOLTIP "Stop the load now, including a request Tally is still working on." ACTION RequestCancel() SEPARATOR
          BUTTON BtnBrowse CAPTION "Browse" PICTURE "BTN_BROWSE" ;
             TOOLTIP "Choose the folder where CSV files will be written." ACTION ChooseFolder()
          BUTTON BtnExport CAPTION "Export" PICTURE "BTN_EXPORT" ;
@@ -73,6 +73,13 @@ FUNCTION Main()
       @ 122, 653 LABEL LblFolder VALUE "Folder" WIDTH 75 HEIGHT 24
       @ 120, 730 TEXTBOX TxtFolder VALUE "" WIDTH 480 HEIGHT 24
       @ 154, 653 CHECKBOX ChkOverwrite CAPTION "Overwrite existing CSV files" VALUE .F. WIDTH 240 HEIGHT 24 TOOLTIP "Allow export to replace CSV files that already exist."
+      @ 156, 905 LABEL LblChunk VALUE "Chunks" WIDTH 55 HEIGHT 24
+      @ 153, 960 COMBOBOX CmbChunk ITEMS { "Vouchers", "Month", "Week", "Day" } VALUE 1 WIDTH 100 HEIGHT 120 ;
+         TOOLTIP "How much data each request to Tally asks for. Vouchers: up to the number on the right per request. Smaller chunks keep each request short; the total time stays about the same." ;
+         ON CHANGE ChunkModeChanged()
+      @ 154, 1068 TEXTBOX TxtChunkSize VALUE 5000 WIDTH 70 HEIGHT 24 NUMERIC MAXLENGTH 7 RIGHTALIGN ;
+         TOOLTIP "Vouchers per request (minimum 100)."
+      @ 156, 1144 LABEL LblChunkUnit VALUE "vouchers" WIDTH 66 HEIGHT 24
 
       DEFINE TAB TabData ;
          AT 200, 12 ;
@@ -224,6 +231,8 @@ STATIC PROCEDURE SetBusy( lBusy, cStatus )
    MainForm.BtnExit.Enabled := ! lBusy
    MainForm.BtnCancel.Enabled := lBusy
    MainForm.TabData.Enabled := ! lBusy
+   MainForm.CmbChunk.Enabled := ! lBusy
+   MainForm.TxtChunkSize.Enabled := ! lBusy .AND. MainForm.CmbChunk.Value == 1
    MainForm.StatusBar.Item( 1 ) := cStatus
    DO EVENTS
 RETURN
@@ -295,7 +304,11 @@ STATIC PROCEDURE LoadTables()
    DO EVENTS
    hResult := TallyLoadAll( AllTrim( MainForm.TxtHost.Value ), cPort, ;
       AllTrim( MainForm.TxtCompany.Value ), AllTrim( MainForm.TxtFrom.Value ), ;
-      AllTrim( MainForm.TxtTo.Value ), { |c| LogMessage( c ) }, { || s_lCancel } )
+      AllTrim( MainForm.TxtTo.Value ), { |c| LogMessage( c ) }, { || s_lCancel }, ;
+      { "Vouchers", "Month", "Week", "Day" }[ Max( 1, MainForm.CmbChunk.Value ) ], ;
+      Max( 100, MainForm.TxtChunkSize.Value ), ;
+      { |cStage, nSec| MainForm.StatusBar.Item( 1 ) := iif( Empty( cStage ), "Loading", cStage ) + ;
+         ": waiting for Tally, " + LTrim( Str( nSec ) ) + " s" } )
    WAIT CLEAR
    DO EVENTS
    IF hResult[ "ok" ]
@@ -419,7 +432,14 @@ STATIC PROCEDURE RequestCancel()
    IF s_lBusy
       s_lCancel := .T.
       MainForm.StatusBar.Item( 1 ) := "Cancellation requested..."
-      LogMessage( "Cancellation requested; the current WinHTTP call must finish first." )
+      LogMessage( "Cancellation requested; stopping the current request." )
+   ENDIF
+RETURN
+
+STATIC PROCEDURE ChunkModeChanged()
+   IF IsControlDefined( TxtChunkSize, MainForm )
+      MainForm.TxtChunkSize.Enabled := ! s_lBusy .AND. MainForm.CmbChunk.Value == 1
+      MainForm.LblChunkUnit.Enabled := MainForm.CmbChunk.Value == 1
    ENDIF
 RETURN
 

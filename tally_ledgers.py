@@ -4,12 +4,14 @@ import pandas as pd
 import xml.etree.ElementTree as ET
 from decimal import Decimal, InvalidOperation
 from xml.sax.saxutils import escape
-from datetime import datetime
+from datetime import datetime, timedelta
 
 # Power BI / Tally configuration
 HOST = "localhost"
 PORT = "9000"
 COMPANY = ""      # Leave blank to auto-detect
+FROM_DATE = ""    # Balances period; leave blank for the company's books period
+TO_DATE = ""
 
 LEDGER_COLUMNS = [
     "MasterID", "Name", "PrimaryGroup", "Nature", "NatureOfGroup", "PAN",
@@ -182,11 +184,83 @@ def fetch_tally_metadata(url, company):
     except: pass
     return vtype_map, group_map
 
-def build_ledger_request_xml(company):
+def tally_request_date(value):
+    text = clean_text(value)
+    for fmt in ("%Y%m%d", "%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y", "%d-%b-%Y"):
+        try:
+            return datetime.strptime(text, fmt).strftime("%Y%m%d")
+        except ValueError:
+            pass
+    return text
+
+
+# --- Balances for the load period ----------------------------------------------------
+# Ledger and stock-item balances are computed by Tally for the request period, so it must be
+# the load period itself. Tally ignores a date it will not accept and keeps an earlier
+# request's period (Educational mode), so each object also reports the period Tally applied
+# (TXMLSVFROM / TXMLSVTO). The exact dates are tried first; if Tally refuses them, the
+# nearest dates it accepts are used and a warning is logged. A licensed Tally takes the exact dates.
+PERIOD_ECHO_COMPUTE = (
+    "<COMPUTE>TXMLSVFrom:$$PyrlYYYYMMDDFormat:##SVFromDate:&quot;&quot;</COMPUTE>"
+    "<COMPUTE>TXMLSVTo:$$PyrlYYYYMMDDFormat:##SVToDate:&quot;&quot;</COMPUTE>"
+)
+
+
+def _echoed_dates(xml_text):
+    got_from = re.search(r"<TXMLSVFROM[^>]*>\s*(\d{8})\s*</TXMLSVFROM>", xml_text or "")
+    got_to = re.search(r"<TXMLSVTO[^>]*>\s*(\d{8})\s*</TXMLSVTO>", xml_text or "")
+    if not got_from and not got_to and "TXMLSVFROM" not in (xml_text or ""):
+        return None
+    return (got_from.group(1) if got_from else ""), (got_to.group(1) if got_to else "")
+
+
+def _nearby_dates(value, step):
+    """Dates Tally may accept near value: 31sts, 1sts and 2nds, going back (step -1) or forward (+1)."""
+    day = datetime.strptime(value, "%Y%m%d").date()
+    found = []
+    probe = day
+    while len(found) < 6:
+        probe += timedelta(days=step)
+        if probe.day in (1, 2, 31) and probe.strftime("%Y%m%d") not in found:
+            found.append(probe.strftime("%Y%m%d"))
+    return found
+
+
+def fetch_exact_period(post, build, from_date, to_date, log=None):
+    """post(xml) -> text; build(sv_from, sv_to) -> request xml whose collection includes PERIOD_ECHO_COMPUTE."""
+    exact_from, exact_to = tally_request_date(from_date), tally_request_date(to_date)
+    if not (exact_from.isdigit() and len(exact_from) == 8 and exact_to.isdigit() and len(exact_to) == 8):
+        return post(build(exact_from, exact_to))
+    starts = [exact_from] + _nearby_dates(exact_from, -1)
+    ends = [exact_to] + _nearby_dates(exact_to, 1)
+    i = j = 0
+    while True:
+        xml = post(build(starts[i], ends[j]))
+        got = _echoed_dates(xml)
+        if got is None:
+            return xml
+        from_ok, to_ok = got[0] == starts[i], got[1] == ends[j]
+        if from_ok and to_ok:
+            if log and (i or j):
+                log(f"WARNING: Tally did not accept the period {format_tally_date(exact_from)} to {format_tally_date(exact_to)}; "
+                    f"balances are for {format_tally_date(starts[i])} to {format_tally_date(ends[j])}.")
+            return xml
+        i += 0 if from_ok else 1
+        j += 0 if to_ok else 1
+        if i >= len(starts) or j >= len(ends):
+            raise ValueError(f"Tally did not accept a period near {format_tally_date(exact_from)} to {format_tally_date(exact_to)}.")
+# --- end of balances for the load period ---------------------------------------------
+
+
+
+def build_ledger_request_xml(company, sv_from="", sv_to=""):
     sv = f"<SVCURRENTCOMPANY>{escape(company)}</SVCURRENTCOMPANY>" if company else ""
+    if sv_from and sv_to:
+        sv += f"<SVFROMDATE TYPE='Date'>{escape(sv_from)}</SVFROMDATE><SVTODATE TYPE='Date'>{escape(sv_to)}</SVTODATE>"
     return (
         f"<ENVELOPE><HEADER><VERSION>1</VERSION><TALLYREQUEST>EXPORT</TALLYREQUEST><TYPE>COLLECTION</TYPE><ID>MyLedgers</ID></HEADER><BODY><DESC><STATICVARIABLES><SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>{sv}</STATICVARIABLES><TDL><TDLMESSAGE>"
-        "<COLLECTION NAME=\"MyLedgers\"><TYPE>Ledger</TYPE><FETCH>Name, Parent, PartyGSTIN, MasterID, StartingFrom, CurrencyName, StateName, OpeningBalance, ClosingBalance, IncomeTaxNumber</FETCH><COMPUTE>PrimaryGroup:$_PrimaryGroup</COMPUTE><COMPUTE>CurrencyFormalName:$FormalName:Currency:$CurrencyName</COMPUTE><COMPUTE>CurrencySymbol:$UnicodeSymbol:Currency:$CurrencyName</COMPUTE><COMPUTE>CurrencyOriginalSymbol:$OriginalSymbol:Currency:$CurrencyName</COMPUTE></COLLECTION></TDLMESSAGE></TDL></DESC></BODY></ENVELOPE>"
+        "<COLLECTION NAME=\"MyLedgers\"><TYPE>Ledger</TYPE><FETCH>Name, Parent, PartyGSTIN, MasterID, StartingFrom, CurrencyName, StateName, OpeningBalance, ClosingBalance, IncomeTaxNumber</FETCH><COMPUTE>PrimaryGroup:$_PrimaryGroup</COMPUTE><COMPUTE>CurrencyFormalName:$FormalName:Currency:$CurrencyName</COMPUTE><COMPUTE>CurrencySymbol:$UnicodeSymbol:Currency:$CurrencyName</COMPUTE><COMPUTE>CurrencyOriginalSymbol:$OriginalSymbol:Currency:$CurrencyName</COMPUTE>"
+        + (PERIOD_ECHO_COMPUTE if sv_from and sv_to else "") + "</COLLECTION></TDLMESSAGE></TDL></DESC></BODY></ENVELOPE>"
     )
 
 def parse_ledgers(root, group_map):
@@ -219,11 +293,14 @@ det_name, det_start, det_end = get_company_info(HOST, PORT)
 sel_comp = COMPANY or det_name
 _, group_map = fetch_tally_metadata(url, sel_comp)
 
-root = parse_xml_root(post_to_tally(url, build_ledger_request_xml(sel_comp)))
+sel_from = FROM_DATE or det_start
+sel_to = TO_DATE or det_end
+root = parse_xml_root(fetch_exact_period(lambda xml_text: post_to_tally(url, xml_text),
+                                         lambda sv_from, sv_to: build_ledger_request_xml(sel_comp, sv_from, sv_to), sel_from, sel_to))
 rows = parse_ledgers(root, group_map)
 
 Ledger = pd.DataFrame(rows, columns=LEDGER_COLUMNS)
 Ledger['CompanyName'] = sel_comp
-Ledger['FromDate'] = format_tally_date(det_start)
-Ledger['ToDate'] = format_tally_date(det_end)
+Ledger['FromDate'] = format_tally_date(tally_request_date(sel_from))
+Ledger['ToDate'] = format_tally_date(tally_request_date(sel_to))
 Ledger = Ledger[LEDGER_COLUMNS]
