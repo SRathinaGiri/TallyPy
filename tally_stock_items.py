@@ -19,6 +19,11 @@ def clean_text(text):
     text = re.sub(r"[\x00-\x08\x0B\x0C\x0E-\x1F]", "", str(text))
     return text.strip()
 
+def one_line(text):
+    """Names pasted into Tally from Excel can carry line breaks or tabs; show them as one space.
+    Ledger lookups, and anything sent back to Tally, must keep using the raw name."""
+    return re.sub(r"\s*[\t\r\n]+\s*", " ", clean_text(text))
+
 def xml_cleanup(xml_text):
     def fix_char_ref(match):
         value = match.group(1)
@@ -183,21 +188,21 @@ root = ET.fromstring(xml_cleanup(fetch_exact_period(post_to_tally, build_stock_i
 rows = []
 for elem in root.iter():
     if strip_ns(elem.tag).upper() == "STOCKITEM":
-        name = clean_text(elem.get("NAME") or elem.findtext("NAME"))
+        name = one_line(elem.get("NAME") or elem.findtext("NAME"))
         if not name: continue 
 
         # Godown detection from Batch Allocations if available
         godown = ""
         for child in elem:
             if "BATCHALLOCATIONS" in strip_ns(child.tag).upper():
-                godown = clean_text(child.findtext("GODOWNNAME"))
+                godown = one_line(child.findtext("GODOWNNAME"))
                 break
 
         rows.append({
             "Name": name,
-            "Parent": clean_text(elem.findtext("PARENT")),
-            "Category": clean_text(elem.findtext("CATEGORY")),
-            "LedgerName": clean_text(elem.findtext("LEDGERNAME")),
+            "Parent": one_line(elem.findtext("PARENT")),
+            "Category": one_line(elem.findtext("CATEGORY")),
+            "LedgerName": one_line(elem.findtext("LEDGERNAME")),
             "OpeningBalance": to_float(elem.findtext("OPENINGBALANCE")),
             "OpeningValue": to_float(elem.findtext("OPENINGVALUE")),
             "ClosingBalance": to_float(elem.findtext("CLOSINGBALANCE")),

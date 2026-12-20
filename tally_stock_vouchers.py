@@ -28,6 +28,11 @@ def clean_text(text):
     text = re.sub(r"[\x00-\x08\x0B\x0C\x0E-\x1F]", "", str(text))
     return text.strip()
 
+def one_line(text):
+    """Names pasted into Tally from Excel can carry line breaks or tabs; show them as one space.
+    Ledger lookups, and anything sent back to Tally, must keep using the raw name."""
+    return re.sub(r"\s*[\t\r\n]+\s*", " ", clean_text(text))
+
 def xml_cleanup(xml_text):
     def fix_char_ref(match):
         value = match.group(1)
@@ -46,7 +51,7 @@ def xml_cleanup(xml_text):
 def direct_child_text(elem, local_name):
     for child in list(elem):
         if strip_ns(child.tag).upper() == local_name.upper():
-            return clean_text(child.text)
+            return one_line(child.text)
     return ""
 
 def format_tally_date(value):

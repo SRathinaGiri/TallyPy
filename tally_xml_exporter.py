@@ -234,6 +234,12 @@ def clean_text(text):
     return text.strip()
 
 
+def one_line(text):
+    """Names pasted into Tally from Excel can carry line breaks or tabs; show them as one space.
+    Ledger lookups, and anything sent back to Tally, must keep using the raw name."""
+    return re.sub(r"\s*[\t\r\n]+\s*", " ", clean_text(text))
+
+
 def xml_cleanup(xml_text):
     def fix_char_ref(match):
         value = match.group(1)
@@ -266,14 +272,14 @@ def direct_children(elem, local_name):
 def direct_child_text(elem, local_name):
     for child in list(elem):
         if strip_ns(child.tag).upper() == local_name.upper():
-            return clean_text(child.text)
+            return one_line(child.text)
     return ""
 
 
 def first_descendant_text(elem, local_name):
     for child in elem.iter():
         if strip_ns(child.tag).upper() == local_name.upper():
-            value = clean_text(child.text)
+            value = one_line(child.text)
             if value:
                 return value
     return ""
@@ -1564,7 +1570,7 @@ def build_ledger_request_xml(company, sv_from="", sv_to=""):
         f"<STATICVARIABLES>{''.join(static_vars)}</STATICVARIABLES>"
         "<TDL><TDLMESSAGE>"
         "<COLLECTION NAME=\"MyLedgers\"><TYPE>Ledger</TYPE>"
-        "<FETCH>Name, Parent, PartyGSTIN, MasterID, StartingFrom, CurrencyName, StateName, OpeningBalance, ClosingBalance, IncomeTaxNumber</FETCH>"
+        "<FETCH>Name, Parent, PartyGSTIN, MasterID, StartingFrom, CurrencyName, LedStateName, StateName, OpeningBalance, ClosingBalance, IncomeTaxNumber</FETCH>"
         "<COMPUTE>PrimaryGroup:$_PrimaryGroup</COMPUTE>"
         "<COMPUTE>CurrencyFormalName:$FormalName:Currency:$CurrencyName</COMPUTE>"
         "<COMPUTE>CurrencySymbol:$UnicodeSymbol:Currency:$CurrencyName</COMPUTE>"
@@ -1797,7 +1803,7 @@ def fetch_tally_metadata(url, company, context=None):
         root_v = parse_xml_root(post_to_tally(url, vtype_xml, context=context))
         for vt in root_v.iter():
             if strip_ns(vt.tag).upper() == "VOUCHERTYPE":
-                name = canonical_voucher_type_name(clean_text(vt.get("NAME")) or direct_child_text(vt, "NAME"))
+                name = canonical_voucher_type_name(one_line(vt.get("NAME")) or direct_child_text(vt, "NAME"))
                 parent = canonical_voucher_type_name(direct_child_text(vt, "PARENT"))
                 if name:
                     vtype_map[name] = parent or name
@@ -1846,7 +1852,7 @@ def parse_ledgers(root, group_map=None):
         if strip_ns(elem.tag).upper() != "LEDGER":
             continue
 
-        name = clean_text(elem.get("NAME")) or direct_child_text(elem, "NAME")
+        name = one_line(elem.get("NAME")) or direct_child_text(elem, "NAME")
         if not name:
             continue
 
@@ -1867,7 +1873,7 @@ def parse_ledgers(root, group_map=None):
             "CurrencyFormalNameRaw": first_non_empty_text(elem, ["CURRENCYFORMALNAME"]) or first_descendant_text(elem, "CURRENCYFORMALNAME"),
             "CurrencySymbolRaw": first_non_empty_text(elem, ["CURRENCYSYMBOL"]) or first_descendant_text(elem, "CURRENCYSYMBOL"),
             "CurrencyOriginalSymbolRaw": first_non_empty_text(elem, ["CURRENCYORIGINALSYMBOL"]) or first_descendant_text(elem, "CURRENCYORIGINALSYMBOL"),
-            "StateName": first_non_empty_text(elem, ["STATENAME"]) or first_descendant_text(elem, "STATENAME"),
+            "StateName": first_non_empty_text(elem, ["LEDSTATENAME", "STATENAME"]) or first_descendant_text(elem, "STATENAME"),
             "Parent": parent,
             "PartyGSTIN": first_non_empty_text(elem, ["PARTYGSTIN", "GSTIN"]) or first_descendant_text(elem, "PARTYGSTIN"),
             "OpeningBalance": to_float(first_non_empty_text(elem, ["OPENINGBALANCE"]) or first_descendant_text(elem, "OPENINGBALANCE")),
@@ -1906,6 +1912,7 @@ LEDGER_LOOKUP_TAGS = {
     "TXMLENTRYPARENTLEDGER": "PARENT",
     "TXMLENTRYPRIMARYGROUP": "PRIMARYGROUP",
     "TXMLENTRYLEDGERGSTIN": "PARTYGSTIN",
+    "TXMLENTRYLEDGERPAN": "INCOMETAXNUMBER",
 }
 
 
@@ -2050,7 +2057,7 @@ def parse_flat_vouchers(root, ledger_meta, company, from_date, to_date, vtype_ma
             "PrimaryGroup": primary_group,
             "Nature": nature,
             "NatureOfGroup": nature_of_group,
-            "PAN": meta.get("PAN", ""),
+            "PAN": direct_child_text(elem, "TXMLENTRYLEDGERPAN"),
             "PartyLedgerName": party_ledger_name,
             "PartyGSTIN": voucher_gstin,
             "LedgerGSTIN": first_non_empty_text(elem, ["TXMLENTRYLEDGERGSTIN", "ENTRYLEDGERGSTIN", "LEDGERGSTIN"]) or meta.get("PartyGSTIN", ""),
@@ -2072,7 +2079,7 @@ def parse_stock_items(root):
     for elem in root.iter():
         if strip_ns(elem.tag).upper() != "STOCKITEM":
             continue
-        name = clean_text(elem.get("NAME")) or direct_child_text(elem, "NAME")
+        name = one_line(elem.get("NAME")) or direct_child_text(elem, "NAME")
         if not name:
             continue
         rows.append({

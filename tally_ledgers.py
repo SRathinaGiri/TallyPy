@@ -38,6 +38,11 @@ def clean_text(text):
     text = re.sub(r"[\x00-\x08\x0B\x0C\x0E-\x1F]", "", str(text))
     return text.strip()
 
+def one_line(text):
+    """Names pasted into Tally from Excel can carry line breaks or tabs; show them as one space.
+    Ledger lookups, and anything sent back to Tally, must keep using the raw name."""
+    return re.sub(r"\s*[\t\r\n]+\s*", " ", clean_text(text))
+
 def xml_cleanup(xml_text):
     def fix_char_ref(match):
         value = match.group(1)
@@ -58,7 +63,7 @@ def xml_cleanup(xml_text):
 def direct_child_text(elem, local_name):
     for child in list(elem):
         if strip_ns(child.tag).upper() == local_name.upper():
-            return clean_text(child.text)
+            return one_line(child.text)
     return ""
 
 def first_non_empty_text(elem, names):
@@ -70,7 +75,7 @@ def first_non_empty_text(elem, names):
 def first_descendant_text(elem, local_name):
     for child in elem.iter():
         if strip_ns(child.tag).upper() == local_name.upper():
-            val = clean_text(child.text)
+            val = one_line(child.text)
             if val: return val
     return ""
 
@@ -259,7 +264,7 @@ def build_ledger_request_xml(company, sv_from="", sv_to=""):
         sv += f"<SVFROMDATE TYPE='Date'>{escape(sv_from)}</SVFROMDATE><SVTODATE TYPE='Date'>{escape(sv_to)}</SVTODATE>"
     return (
         f"<ENVELOPE><HEADER><VERSION>1</VERSION><TALLYREQUEST>EXPORT</TALLYREQUEST><TYPE>COLLECTION</TYPE><ID>MyLedgers</ID></HEADER><BODY><DESC><STATICVARIABLES><SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>{sv}</STATICVARIABLES><TDL><TDLMESSAGE>"
-        "<COLLECTION NAME=\"MyLedgers\"><TYPE>Ledger</TYPE><FETCH>Name, Parent, PartyGSTIN, MasterID, StartingFrom, CurrencyName, StateName, OpeningBalance, ClosingBalance, IncomeTaxNumber</FETCH><COMPUTE>PrimaryGroup:$_PrimaryGroup</COMPUTE><COMPUTE>CurrencyFormalName:$FormalName:Currency:$CurrencyName</COMPUTE><COMPUTE>CurrencySymbol:$UnicodeSymbol:Currency:$CurrencyName</COMPUTE><COMPUTE>CurrencyOriginalSymbol:$OriginalSymbol:Currency:$CurrencyName</COMPUTE>"
+        "<COLLECTION NAME=\"MyLedgers\"><TYPE>Ledger</TYPE><FETCH>Name, Parent, PartyGSTIN, MasterID, StartingFrom, CurrencyName, LedStateName, StateName, OpeningBalance, ClosingBalance, IncomeTaxNumber</FETCH><COMPUTE>PrimaryGroup:$_PrimaryGroup</COMPUTE><COMPUTE>CurrencyFormalName:$FormalName:Currency:$CurrencyName</COMPUTE><COMPUTE>CurrencySymbol:$UnicodeSymbol:Currency:$CurrencyName</COMPUTE><COMPUTE>CurrencyOriginalSymbol:$OriginalSymbol:Currency:$CurrencyName</COMPUTE>"
         + (PERIOD_ECHO_COMPUTE if sv_from and sv_to else "") + "</COLLECTION></TDLMESSAGE></TDL></DESC></BODY></ENVELOPE>"
     )
 
@@ -267,10 +272,10 @@ def parse_ledgers(root, group_map):
     ledger_rows, ledger_lookup = [], {}
     for elem in root.iter():
         if strip_ns(elem.tag).upper() != "LEDGER": continue
-        name = clean_text(elem.get("NAME")) or direct_child_text(elem, "NAME")
+        name = one_line(elem.get("NAME")) or direct_child_text(elem, "NAME")
         if not name: continue
         parent = direct_child_text(elem, "PARENT"); gi = group_map.get(parent, {})
-        row = {"MasterID": clean_text(elem.get("MASTERID")) or direct_child_text(elem, "MASTERID"), "Name": name, "PrimaryGroup": gi.get("PrimaryGroup") or first_non_empty_text(elem, ["PRIMARYGROUP"]) or first_descendant_text(elem, "PRIMARYGROUP"), "Nature": "", "NatureOfGroup": gi.get("Nature", ""), "PAN": first_non_empty_text(elem, ["INCOMETAXNUMBER", "PAN"]) or first_descendant_text(elem, "INCOMETAXNUMBER"), "StartingFrom": direct_child_text(elem, "STARTINGFROM") or first_descendant_text(elem, "STARTINGFROM"), "CurrencyNameRaw": direct_child_text(elem, "CURRENCYNAME") or first_descendant_text(elem, "CURRENCYNAME"), "CurrencyFormalNameRaw": direct_child_text(elem, "CURRENCYFORMALNAME") or first_descendant_text(elem, "CURRENCYFORMALNAME"), "CurrencySymbolRaw": direct_child_text(elem, "CURRENCYSYMBOL") or first_descendant_text(elem, "CURRENCYSYMBOL"), "CurrencyOriginalSymbolRaw": direct_child_text(elem, "CURRENCYORIGINALSYMBOL") or first_descendant_text(elem, "CURRENCYORIGINALSYMBOL"), "StateName": direct_child_text(elem, "STATENAME") or first_descendant_text(elem, "STATENAME"), "Parent": parent, "PartyGSTIN": first_non_empty_text(elem, ["PARTYGSTIN", "GSTIN"]) or first_descendant_text(elem, "PARTYGSTIN"), "OpeningBalance": to_float(first_non_empty_text(elem, ["OPENINGBALANCE"]) or first_descendant_text(elem, "OPENINGBALANCE")), "ClosingBalance": to_float(first_non_empty_text(elem, ["CLOSINGBALANCE"]) or first_descendant_text(elem, "CLOSINGBALANCE"))}
+        row = {"MasterID": clean_text(elem.get("MASTERID")) or direct_child_text(elem, "MASTERID"), "Name": name, "PrimaryGroup": gi.get("PrimaryGroup") or first_non_empty_text(elem, ["PRIMARYGROUP"]) or first_descendant_text(elem, "PRIMARYGROUP"), "Nature": "", "NatureOfGroup": gi.get("Nature", ""), "PAN": first_non_empty_text(elem, ["INCOMETAXNUMBER", "PAN"]) or first_descendant_text(elem, "INCOMETAXNUMBER"), "StartingFrom": direct_child_text(elem, "STARTINGFROM") or first_descendant_text(elem, "STARTINGFROM"), "CurrencyNameRaw": direct_child_text(elem, "CURRENCYNAME") or first_descendant_text(elem, "CURRENCYNAME"), "CurrencyFormalNameRaw": direct_child_text(elem, "CURRENCYFORMALNAME") or first_descendant_text(elem, "CURRENCYFORMALNAME"), "CurrencySymbolRaw": direct_child_text(elem, "CURRENCYSYMBOL") or first_descendant_text(elem, "CURRENCYSYMBOL"), "CurrencyOriginalSymbolRaw": direct_child_text(elem, "CURRENCYORIGINALSYMBOL") or first_descendant_text(elem, "CURRENCYORIGINALSYMBOL"), "StateName": first_non_empty_text(elem, ["LEDSTATENAME", "STATENAME"]) or first_descendant_text(elem, "STATENAME"), "Parent": parent, "PartyGSTIN": first_non_empty_text(elem, ["PARTYGSTIN", "GSTIN"]) or first_descendant_text(elem, "PARTYGSTIN"), "OpeningBalance": to_float(first_non_empty_text(elem, ["OPENINGBALANCE"]) or first_descendant_text(elem, "OPENINGBALANCE")), "ClosingBalance": to_float(first_non_empty_text(elem, ["CLOSINGBALANCE"]) or first_descendant_text(elem, "CLOSINGBALANCE"))}
         ledger_rows.append(row); ledger_lookup[name] = row
     for r in ledger_rows:
         if not r["PrimaryGroup"]: r["PrimaryGroup"] = ledger_primary_group(r["Name"], ledger_lookup)

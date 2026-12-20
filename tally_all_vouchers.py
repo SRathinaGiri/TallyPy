@@ -139,6 +139,12 @@ def clean_text(text):
     return text.strip()
 
 
+def one_line(text):
+    """Names pasted into Tally from Excel can carry line breaks or tabs; show them as one space.
+    Ledger lookups, and anything sent back to Tally, must keep using the raw name."""
+    return re.sub(r"\s*[\t\r\n]+\s*", " ", clean_text(text))
+
+
 def xml_cleanup(xml_text):
     def fix_char_ref(match):
         value = match.group(1)
@@ -162,7 +168,7 @@ def xml_cleanup(xml_text):
 def direct_child_text(elem, local_name):
     for child in list(elem):
         if strip_ns(child.tag).upper() == local_name.upper():
-            return clean_text(child.text)
+            return one_line(child.text)
     return ""
 
 
@@ -591,6 +597,7 @@ LEDGER_LOOKUP_TAGS = {
     "TXMLENTRYPARENTLEDGER": "PARENT",
     "TXMLENTRYPRIMARYGROUP": "PRIMARYGROUP",
     "TXMLENTRYLEDGERGSTIN": "PARTYGSTIN",
+    "TXMLENTRYLEDGERPAN": "INCOMETAXNUMBER",
 }
 
 
@@ -671,7 +678,7 @@ def fetch_tally_metadata(url, company):
     voucher_root = parse_xml_root(post_to_tally(url, voucher_xml))
     for vt in voucher_root.iter():
         if strip_ns(vt.tag).upper() == "VOUCHERTYPE":
-            name = canonical_voucher_type_name(clean_text(vt.get("NAME")) or direct_child_text(vt, "NAME"))
+            name = canonical_voucher_type_name(one_line(vt.get("NAME")) or direct_child_text(vt, "NAME"))
             parent = canonical_voucher_type_name(direct_child_text(vt, "PARENT"))
             if name:
                 vtype_map[name] = parent or name
@@ -706,7 +713,7 @@ def parse_ledgers(root, group_map):
     for elem in root.iter():
         if strip_ns(elem.tag).upper() != "LEDGER":
             continue
-        name = clean_text(elem.get("NAME")) or direct_child_text(elem, "NAME")
+        name = one_line(elem.get("NAME")) or direct_child_text(elem, "NAME")
         if not name:
             continue
         parent = direct_child_text(elem, "PARENT")
@@ -834,7 +841,7 @@ def parse_voucher_rows(root, ledger_meta, company, from_date, to_date, vtype_map
             "PrimaryGroup": direct_child_text(entry, "TXMLENTRYPRIMARYGROUP") or meta.get("PrimaryGroup", ""),
             "Nature": meta.get("Nature", ""),
             "NatureOfGroup": meta.get("NatureOfGroup", ""),
-            "PAN": meta.get("PAN", ""),
+            "PAN": direct_child_text(entry, "TXMLENTRYLEDGERPAN"),
             "PartyLedgerName": direct_child_text(entry, "TXMLPARTYLEDGERNAME"),
             "PartyGSTIN": direct_child_text(entry, "TXMLPARTYGSTIN"),
             "LedgerGSTIN": direct_child_text(entry, "TXMLENTRYLEDGERGSTIN") or meta.get("PartyGSTIN", ""),

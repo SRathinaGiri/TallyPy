@@ -3,7 +3,7 @@
 STATIC s_cLog := ""
 
 FUNCTION Main()
-   LOCAL hResult := TallyLoadAll( "localhost", "9000", "Venkateshwara Traders", ;
+   LOCAL hResult := TallyLoadAll( "localhost", "9000", "Test Company", ;
       "20200401", "20210331", {|cText| TestLog( cText ) }, {|| .F. } )
    LOCAL cOutput := "OK=" + iif( hResult[ "ok" ], "TRUE", "FALSE" ) + Chr( 13 ) + Chr( 10 ) + ;
       "ERROR=" + hResult[ "error" ] + Chr( 13 ) + Chr( 10 ) + s_cLog

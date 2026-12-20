@@ -383,7 +383,7 @@ STATIC FUNCTION FetchMetadata( cHost, cPort, cCompany )
    FOR n := 0 TO oNodes:length - 1
       oNode := oNodes:item( n )
       cName := FirstValue( oNode, { "NAME" } )
-      IF Empty( cName ); cName := XmlAttribute( oNode, "NAME" ); ENDIF
+      IF Empty( cName ); cName := OneLine( XmlAttribute( oNode, "NAME" ) ); ENDIF
       IF ! Empty( cName ); hTypes[ Upper( cName ) ] := FirstValue( oNode, { "PARENT" } ); ENDIF
    NEXT
 
@@ -395,7 +395,7 @@ STATIC FUNCTION FetchMetadata( cHost, cPort, cCompany )
    FOR n := 0 TO oNodes:length - 1
       oNode := oNodes:item( n )
       cName := FirstValue( oNode, { "NAME" } )
-      IF Empty( cName ); cName := XmlAttribute( oNode, "NAME" ); ENDIF
+      IF Empty( cName ); cName := OneLine( XmlAttribute( oNode, "NAME" ) ); ENDIF
       IF ! Empty( cName )
          hGroup := {=>}
          hGroup[ "parent" ] := FirstValue( oNode, { "PARENT" } )
@@ -416,7 +416,7 @@ STATIC FUNCTION ParseLedgers( oDoc, hGroups, cCompany, cFrom, cTo )
       IF n % 200 == 0; DO EVENTS; ENDIF
       oNode := oNodes:item( n )
       cName := FirstValue( oNode, { "NAME" } )
-      IF Empty( cName ); cName := XmlAttribute( oNode, "NAME" ); ENDIF
+      IF Empty( cName ); cName := OneLine( XmlAttribute( oNode, "NAME" ) ); ENDIF
       IF Empty( cName ); LOOP; ENDIF
       cParent := FirstValue( oNode, { "PARENT" } )
       cPrimary := FirstValue( oNode, { "PRIMARYGROUP", "_PRIMARYGROUP" } )
@@ -427,7 +427,7 @@ STATIC FUNCTION ParseLedgers( oDoc, hGroups, cCompany, cFrom, cTo )
          FirstValue( oNode, { "MASTERID" } ), cName, cPrimary, aNature[ 1 ], aNature[ 2 ], ;
          FirstValue( oNode, { "INCOMETAXNUMBER", "PAN" } ), FormatTallyDate( FirstValue( oNode, { "STARTINGFROM" } ) ), ;
          FirstValue( oNode, { "CURRENCYSYMBOL", "CURRENCYORIGINALSYMBOL", "CURRENCYNAME" } ), ;
-         FirstValue( oNode, { "STATENAME" } ), cParent, FirstValue( oNode, { "PARTYGSTIN" } ), ;
+         FirstValue( oNode, { "LEDSTATENAME", "STATENAME" } ), cParent, FirstValue( oNode, { "PARTYGSTIN" } ), ;
          NumberText( FirstValue( oNode, { "OPENINGBALANCE" } ) ), NumberText( FirstValue( oNode, { "CLOSINGBALANCE" } ) ), ;
          cCompany, FormatTallyDate( cFrom ), FormatTallyDate( cTo ) } )
    NEXT
@@ -467,7 +467,7 @@ STATIC FUNCTION ParseVoucherRows( oDoc, hVTypes, hLedgerMap, cCompany, cFrom, cT
          NumToText( nAmount ), iif( lDebit, "Dr", "Cr" ), ;
          NumToText( iif( lDebit, Abs( nAmount ), 0 ) ), NumToText( iif( lDebit, 0, Abs( nAmount ) ) ), ;
          LedgerValue( hLed, "parent" ), ;
-         cPrimary, aNature[ 1 ], aNature[ 2 ], "", cParty, ;
+         cPrimary, aNature[ 1 ], aNature[ 2 ], LedgerValue( hLed, "pan" ), cParty, ;
          FirstValue( oNode, { "TXMLPARTYGSTIN", "PARTYGSTIN" } ), ;
          LedgerValue( hLed, "gstin" ), ;
          FirstValue( oNode, { "TXMLVOUCHERNARRATION", "NARRATION", "VOUCHERNARRATION" } ), cOptional, ;
@@ -569,6 +569,7 @@ STATIC FUNCTION LedgerLookupMap( oDoc )
       hLed[ "parent" ] := FirstValue( oNode, { "PARENT" } )
       hLed[ "primary" ] := FirstValue( oNode, { "PRIMARYGROUP" } )
       hLed[ "gstin" ] := FirstValue( oNode, { "PARTYGSTIN" } )
+      hLed[ "pan" ] := FirstValue( oNode, { "INCOMETAXNUMBER", "PAN" } )
       hMap[ cKey ] := hLed
    NEXT
 RETURN hMap
@@ -606,7 +607,7 @@ STATIC FUNCTION ParseStockItems( oDoc, cCompany, cFrom, cTo )
       IF n % 200 == 0; DO EVENTS; ENDIF
       oNode := oNodes:item( n )
       cName := FirstValue( oNode, { "NAME" } )
-      IF Empty( cName ); cName := XmlAttribute( oNode, "NAME" ); ENDIF
+      IF Empty( cName ); cName := OneLine( XmlAttribute( oNode, "NAME" ) ); ENDIF
       IF Empty( cName ); LOOP; ENDIF
       AAdd( aRows, { cName, FirstValue( oNode, { "PARENT" } ), FirstValue( oNode, { "CATEGORY" } ), ;
          FirstValue( oNode, { "LEDGERNAME" } ), NumberText( FirstValue( oNode, { "OPENINGBALANCE" } ) ), ;
@@ -638,7 +639,7 @@ RETURN aRows
 STATIC FUNCTION BuildLedgerRequest( cCompany, cSvFrom, cSvTo )
 RETURN Envelope( "MyLedgers", StaticVars( cCompany, cSvFrom, cSvTo ), ;
    "<COLLECTION NAME='MyLedgers'><TYPE>Ledger</TYPE>" + ;
-   "<FETCH>Name, Parent, PartyGSTIN, MasterID, StartingFrom, CurrencyName, StateName, OpeningBalance, ClosingBalance, IncomeTaxNumber</FETCH>" + ;
+   "<FETCH>Name, Parent, PartyGSTIN, MasterID, StartingFrom, CurrencyName, LedStateName, StateName, OpeningBalance, ClosingBalance, IncomeTaxNumber</FETCH>" + ;
    "<COMPUTE>PrimaryGroup:$_PrimaryGroup</COMPUTE><COMPUTE>CurrencySymbol:$UnicodeSymbol:Currency:$CurrencyName</COMPUTE>" + ;
    "<COMPUTE>CurrencyOriginalSymbol:$OriginalSymbol:Currency:$CurrencyName</COMPUTE>" + PeriodEchoCompute() + "</COLLECTION>" )
 
@@ -1140,9 +1141,24 @@ STATIC FUNCTION FirstValue( oNode, aNames )
    LOCAL cName, cValue
    FOR EACH cName IN aNames
       cValue := XmlNodeText( oNode, cName )
-      IF ! Empty( cValue ); RETURN cValue; ENDIF
+      IF ! Empty( cValue ); RETURN OneLine( cValue ); ENDIF
    NEXT
 RETURN ""
+
+/*
+ * Names pasted into Tally from Excel can carry line breaks or tabs, at the end or between
+ * words. Exported values get one space instead, so a name reads the same in every CSV.
+ * LedgerLookupMap must keep using the raw name, and so must anything sent back to Tally.
+ */
+STATIC FUNCTION OneLine( cValue )
+   LOCAL cPart, cResult := ""
+   cValue := StrTran( StrTran( cValue, Chr( 13 ), Chr( 10 ) ), Chr( 9 ), Chr( 10 ) )
+   IF ! Chr( 10 ) $ cValue; RETURN cValue; ENDIF
+   FOR EACH cPart IN hb_ATokens( cValue, Chr( 10 ) )
+      cPart := AllTrim( cPart )
+      IF ! Empty( cPart ); cResult += iif( Empty( cResult ), "", " " ) + cPart; ENDIF
+   NEXT
+RETURN cResult
 
 STATIC FUNCTION XmlAttribute( oNode, cName )
    LOCAL cValue := ""

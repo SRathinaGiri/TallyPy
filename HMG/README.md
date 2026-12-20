@@ -55,6 +55,11 @@ the complete datasets into grid controls. Voucher and inventory requests are
 split by calendar month to keep Tally responses manageable. CSV files are
 UTF-8 with a BOM and are streamed to disk row-by-row.
 
+Line breaks and tabs inside names and narrations (usually from names pasted
+out of Excel) are exported as a single space, so ledger and stock-item names
+match across the CSV files. Two masters that differ only by a line break will
+show the same name; ledgers can still be told apart by `MasterID`.
+
 The first tab summarizes row counts for all five datasets and shows Amount,
 Debit Amount, Credit Amount, and Debit minus Credit totals for Vouchers and
 All Vouchers.
